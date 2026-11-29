@@ -8,6 +8,7 @@ import {
   Link2,
   FolderInput,
   FolderOpen,
+  GitBranch,
   Pencil,
   Pin,
   Plus,
@@ -910,6 +911,12 @@ export function Sidebar({ project }: { project: Project }) {
             label={t("items.files")}
             active={location.pathname.startsWith("/files")}
             onClick={() => navigate("/files")}
+          />
+          <NavRow
+            icon={<GitBranch size={16} />}
+            label={t("items.workflows")}
+            active={location.pathname.startsWith("/workflows")}
+            onClick={() => navigate("/workflows")}
           />
           <NavRow
             icon={<IconPlayOutlineRegular size={16} />}

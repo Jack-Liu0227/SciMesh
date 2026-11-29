@@ -9,7 +9,26 @@
 // Zen has retired.
 
 use serde::Serialize;
-use std::time::Duration;
+use std::io::Read;
+use std::time::{Duration, Instant};
+
+const MAX_RESPONSE_BYTES: u64 = 2_000_000;
+const MAX_MODELS: usize = 1_000;
+
+fn response_text(response: reqwest::blocking::Response) -> Result<String, String> {
+    let response = response
+        .error_for_status()
+        .map_err(|_| "model endpoint rejected the request")?;
+    let mut text = String::new();
+    response
+        .take(MAX_RESPONSE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| "could not read model endpoint response")?;
+    if text.len() as u64 > MAX_RESPONSE_BYTES {
+        return Err("model endpoint response is too large".into());
+    }
+    Ok(text)
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -54,11 +73,12 @@ pub fn fetch_zen_models() -> Result<Vec<String>, String> {
     let body = client(ZEN_MODELS_URL)?
         .get(ZEN_MODELS_URL)
         .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("could not reach the OpenCode Zen model list: {e}"))?
-        .text()
-        .map_err(|e| format!("could not read the OpenCode Zen model list: {e}"))?;
-    Ok(parse_openai_models(&body)?.into_iter().map(|m| m.id).collect())
+        .map_err(|_| "could not reach the OpenCode Zen model list")?;
+    let body = response_text(body)?;
+    Ok(parse_openai_models(&body)?
+        .into_iter()
+        .map(|m| m.id)
+        .collect())
 }
 
 fn probe(base_url: &str, api_key: Option<&str>, kind: &str) -> Result<ProbeResult, String> {
@@ -66,18 +86,36 @@ fn probe(base_url: &str, api_key: Option<&str>, kind: &str) -> Result<ProbeResul
     if base.is_empty() {
         return Err("Base URL is empty".into());
     }
+    let url = reqwest::Url::parse(base).map_err(|_| "model endpoint URL is invalid")?;
+    if !["http", "https"].contains(&url.scheme())
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "model endpoint must be an HTTP URL without credentials, query or fragment".into(),
+        );
+    }
     // Ollama's native API is the only common local server that reports each
     // model's context length, so try it first. Its OpenAI-compatible base is
     // `…:11434/v1`; the native API lives at the root.
     if let Some(models) = probe_ollama(base.trim_end_matches("/v1")) {
-        return Ok(ProbeResult { base_url: base.into(), models });
+        return Ok(ProbeResult {
+            base_url: base.into(),
+            models,
+        });
     }
     let list = |base: &str| match kind {
         "anthropic" => probe_anthropic(base, api_key),
         _ => probe_openai(base, api_key),
     };
     match list(base) {
-        Ok(models) => Ok(ProbeResult { base_url: base.into(), models }),
+        Ok(models) => Ok(ProbeResult {
+            base_url: base.into(),
+            models,
+        }),
         // Relay gateways (new-api / one-api, e.g. RunAPI) serve their web
         // console at the root, so `{root}/models` answers 200 with an HTML
         // page; the API lives under /v1. Retry there and hand the corrected
@@ -85,7 +123,10 @@ fn probe(base_url: &str, api_key: Option<&str>, kind: &str) -> Result<ProbeResul
         Err(e) if !base.ends_with("/v1") => {
             let v1 = format!("{base}/v1");
             list(&v1)
-                .map(|models| ProbeResult { base_url: v1, models })
+                .map(|models| ProbeResult {
+                    base_url: v1,
+                    models,
+                })
                 .map_err(|_| e)
         }
         Err(e) => Err(e),
@@ -99,18 +140,29 @@ fn probe(base_url: &str, api_key: Option<&str>, kind: &str) -> Result<ProbeResul
 fn client(target: &str) -> Result<reqwest::blocking::Client, String> {
     let mut builder = reqwest::blocking::Client::builder()
         .user_agent("SciMesh model probe")
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5));
     if is_loopback(target) {
         builder = builder.no_proxy();
     }
-    builder.build().map_err(|e| format!("could not create HTTP client: {e}"))
+    builder
+        .build()
+        .map_err(|e| format!("could not create HTTP client: {e}"))
 }
 
 fn is_loopback(target: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(target) else { return false };
-    let host = url.host_str().unwrap_or("").trim_start_matches('[').trim_end_matches(']');
+    let Ok(url) = reqwest::Url::parse(target) else {
+        return false;
+    };
+    let host = url
+        .host_str()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .trim_end_matches(']');
     host.eq_ignore_ascii_case("localhost")
-        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Ollama native API: GET /api/tags lists models, POST /api/show reports
@@ -118,28 +170,28 @@ fn is_loopback(target: &str) -> bool {
 /// Ollama server (any transport/HTTP/parse failure on /api/tags).
 fn probe_ollama(root: &str) -> Option<Vec<ProbedModel>> {
     let client = client(root).ok()?;
-    let body = client
-        .get(format!("{root}/api/tags"))
-        .send()
-        .and_then(|r| r.error_for_status())
-        .ok()?
-        .text()
-        .ok()?;
+    let body = client.get(format!("{root}/api/tags")).send().ok()?;
+    let body = response_text(body).ok()?;
     let names = parse_ollama_tags(&body)?;
+    let deadline = Instant::now() + Duration::from_secs(8);
     let models = names
         .into_iter()
+        .take(MAX_MODELS)
         .map(|name| {
             // Context length is best-effort per model — a failed /api/show
             // still lists the model, it just falls back to the app default.
-            let context = client
-                .post(format!("{root}/api/show"))
-                .header("content-type", "application/json")
-                .body(serde_json::json!({ "model": name }).to_string())
-                .send()
-                .and_then(|r| r.error_for_status())
-                .ok()
-                .and_then(|r| r.text().ok())
-                .and_then(|body| parse_ollama_show_context(&body));
+            let context = if Instant::now() < deadline {
+                client
+                    .post(format!("{root}/api/show"))
+                    .header("content-type", "application/json")
+                    .body(serde_json::json!({ "model": name }).to_string())
+                    .send()
+                    .ok()
+                    .and_then(|r| response_text(r).ok())
+                    .and_then(|body| parse_ollama_show_context(&body))
+            } else {
+                None
+            };
             ProbedModel { id: name, context }
         })
         .collect();
@@ -173,12 +225,7 @@ fn probe_openai(base: &str, api_key: Option<&str>) -> Result<Vec<ProbedModel>, S
     if let Some(key) = api_key.filter(|k| !k.is_empty()) {
         req = req.bearer_auth(key);
     }
-    let body = req
-        .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("could not list models: {e}"))?
-        .text()
-        .map_err(|e| format!("could not read the model list: {e}"))?;
+    let body = response_text(req.send().map_err(|_| "could not reach the model list")?)?;
     parse_openai_models(&body)
 }
 
@@ -193,6 +240,7 @@ fn parse_openai_models(body: &str) -> Result<Vec<ProbedModel>, String> {
         .ok_or("model list had no data array")?;
     let models: Vec<ProbedModel> = list
         .iter()
+        .take(MAX_MODELS)
         .filter_map(|m| {
             let id = m.get("id")?.as_str()?.to_string();
             let context = ["context_length", "max_model_len", "max_context_length"]
@@ -215,12 +263,7 @@ fn probe_anthropic(base: &str, api_key: Option<&str>) -> Result<Vec<ProbedModel>
     if let Some(key) = api_key.filter(|k| !k.is_empty()) {
         req = req.header("x-api-key", key);
     }
-    let body = req
-        .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("could not list models: {e}"))?
-        .text()
-        .map_err(|e| format!("could not read the model list: {e}"))?;
+    let body = response_text(req.send().map_err(|_| "could not reach the model list")?)?;
     parse_openai_models(&body)
 }
 
@@ -228,10 +271,18 @@ fn probe_anthropic(base: &str, api_key: Option<&str>) -> Result<Vec<ProbedModel>
 mod tests {
     #[test]
     fn only_this_machine_skips_the_proxy() {
-        for local in ["http://localhost:11434", "http://127.0.0.1:1234/v1", "http://[::1]:8000"] {
+        for local in [
+            "http://localhost:11434",
+            "http://127.0.0.1:1234/v1",
+            "http://[::1]:8000",
+        ] {
             assert!(super::is_loopback(local), "{local}");
         }
-        for remote in ["https://api.deepseek.com", "http://192.168.1.5:11434", "not a url"] {
+        for remote in [
+            "https://api.deepseek.com",
+            "http://192.168.1.5:11434",
+            "not a url",
+        ] {
             assert!(!super::is_loopback(remote), "{remote}");
         }
     }
@@ -269,7 +320,13 @@ mod tests {
         let models = parse_openai_models(body).unwrap();
         assert_eq!(models[0].context, Some(32768));
         assert_eq!(models[1].context, Some(131072));
-        assert_eq!(models[2], ProbedModel { id: "plain-model".into(), context: None });
+        assert_eq!(
+            models[2],
+            ProbedModel {
+                id: "plain-model".into(),
+                context: None
+            }
+        );
     }
 
     #[test]
@@ -289,7 +346,9 @@ mod tests {
         let handle = std::thread::spawn(move || {
             // Serve enough requests for a probe run, then stop.
             for _ in 0..16 {
-                let Ok((mut stream, _)) = listener.accept() else { return };
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
@@ -328,7 +387,10 @@ mod tests {
         let models = probe(&format!("{base}/v1"), None, "openai").unwrap().models;
         assert_eq!(
             models,
-            vec![ProbedModel { id: "nemotron:latest".into(), context: Some(131072) }]
+            vec![ProbedModel {
+                id: "nemotron:latest".into(),
+                context: Some(131072)
+            }]
         );
     }
 
@@ -340,7 +402,13 @@ mod tests {
         )]);
         let result = probe(&format!("{base}/v1"), Some("sk-test"), "openai").unwrap();
         assert_eq!(result.base_url, format!("{base}/v1"));
-        assert_eq!(result.models, vec![ProbedModel { id: "vllm-model".into(), context: Some(32768) }]);
+        assert_eq!(
+            result.models,
+            vec![ProbedModel {
+                id: "vllm-model".into(),
+                context: Some(32768)
+            }]
+        );
     }
 
     #[test]
@@ -362,4 +430,3 @@ mod tests {
         assert!(err.starts_with("model list was not JSON"), "{err}");
     }
 }
-

@@ -39,12 +39,29 @@ struct RuntimeLifecycle {
 /// "stopped", spawn on the same port, and overwrite each other's child handle.
 #[derive(Default)]
 pub struct RuntimeState {
+    transition: Mutex<()>,
+    workflow_execution: Mutex<()>,
     lifecycle: Mutex<RuntimeLifecycle>,
     /// The tail of what the running sidecar wrote to stderr. A process that
     /// refuses to start says why there and then exits, so without this the exit
     /// status alone ("exit code 1") explains nothing — and it takes more than
     /// one LINE: the runtime prints a headline plus the detail under it.
     stderr_tail: Mutex<Vec<String>>,
+}
+
+pub(crate) fn workflow_execution_lock(
+    state: &RuntimeState,
+) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+    state
+        .workflow_execution
+        .lock()
+        .map_err(|_| "Workflow execution lock failed".into())
+}
+
+fn fence_workflows(state: &RuntimeState) {
+    if let Err(error) = crate::workflow_runtime::shutdown_runtime(state) {
+        eprintln!("Workflow shutdown failed: {error}");
+    }
 }
 
 /// A sidecar that exited: how many have, and the last one's own words. None
@@ -249,7 +266,10 @@ pub fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     // Same directory, so the rename never crosses a filesystem — and unique per
     // call, so two writers cannot land on each other's temp file.
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config");
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
     let tmp = dir.join(format!(".{name}.{}.tmp", random_hex(8)));
     let write = || -> std::io::Result<()> {
         use std::io::Write;
@@ -356,117 +376,10 @@ pub fn take_config_quarantine_notice(env: &Env) -> Option<String> {
     (!note.is_empty()).then_some(note)
 }
 
-/// The user's existing OpenCode auth file (their login / free credits), if any.
-/// Read-only: we copy it into our sandbox so the bundled runtime can use the same
-/// login, but we never modify the user's file or sessions.
-fn user_auth_source() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
-            candidates.push(PathBuf::from(xdg).join("opencode").join("auth.json"));
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        candidates.push(PathBuf::from(&home).join(".local/share/opencode/auth.json"));
-    }
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        candidates.push(PathBuf::from(appdata).join("opencode").join("auth.json"));
-    }
-    candidates.into_iter().find(|p| p.exists())
-}
-
-/// Bring the user's own OpenCode login into the app's runtime, EXPLICITLY (from
-/// the Settings page) — never silently. Returns false when there is no login to
-/// import. API keys go through the application's OS-backed settings; OAuth
-/// sessions go through the runtime's credential API.
-pub fn import_opencode_login(env: &Env) -> Result<bool, String> {
-    let Some(src) = user_auth_source() else {
-        return Ok(false);
-    };
-    let text = std::fs::read_to_string(&src).map_err(|e| format!("read {}: {e}", src.display()))?;
-    let auth: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("{} is not readable: {e}", src.display()))?;
-    let Some(entries) = auth.as_object().filter(|m| !m.is_empty()) else {
-        return Ok(false);
-    };
-    let base = sidecar_url(env.runtime()).ok_or("start the agent runtime first")?;
-    let pw = server_password();
-    let client = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let get = |path: &str| -> Option<serde_json::Value> {
-        let text = client.get(format!("{base}{path}")).basic_auth("opencode", Some(pw)).send().ok()?.text().ok()?;
-        serde_json::from_str::<serde_json::Value>(&text).ok().map(|v| v["data"].clone())
-    };
-    // An OAuth credential names the sign-in method it came from, which an
-    // OpenCode 1 login never recorded: the provider's (first) OAuth method.
-    let integrations = get("/api/integration").unwrap_or_default();
-    let oauth_method = |provider: &str| -> Option<String> {
-        integrations
-            .as_array()?
-            .iter()
-            .find(|i| i["id"] == provider)?["methods"]
-            .as_array()?
-            .iter()
-            .find(|m| m["type"] == "oauth")?["id"]
-            .as_str()
-            .map(str::to_string)
-    };
-    let mut imported = 0;
-    let mut keys = serde_json::json!({"provider":{}});
-    for (provider, entry) in entries {
-        if entry["type"] == "api" {
-            if let Some(key) = entry["key"].as_str().filter(|key| !key.is_empty()) {
-                keys["provider"][provider]["options"]["apiKey"] = serde_json::json!(key);
-                imported += 1;
-            }
-            continue;
-        }
-        let Some(body) = credential_body(provider, entry, oauth_method(provider).as_deref()) else {
-            continue;
-        };
-        let status = client
-            .post(format!("{base}/api/credential"))
-            .basic_auth("opencode", Some(pw))
-            .header("Content-Type", "application/json")
-            .body(body.to_string())
-            .send()
-            .map(|r| r.status().as_u16())
-            .unwrap_or(0);
-        // 409: the runtime already holds it.
-        if (200..300).contains(&status) || status == 409 {
-            imported += 1;
-        }
-    }
-    if keys["provider"].as_object().is_some_and(|providers| !providers.is_empty()) {
-        patch_agent_config(env, keys)?;
-    }
-    Ok(imported > 0)
-}
-
-/// One `auth.json` entry as OpenCode 2's credential: an API key as a key, an
-/// OAuth login (with its sign-in method) as OAuth. Anything else — a login kind
-/// with no OpenCode 2 counterpart, or OAuth with no method to name — is None.
-fn credential_body(provider: &str, entry: &serde_json::Value, oauth_method: Option<&str>) -> Option<serde_json::Value> {
-    let value = match entry["type"].as_str()? {
-        "api" => serde_json::json!({ "type": "key", "key": entry["key"].as_str()? }),
-        "oauth" => serde_json::json!({
-            "type": "oauth",
-            "methodID": oauth_method?,
-            "refresh": entry["refresh"].as_str()?,
-            "access": entry["access"].as_str()?,
-            "expires": entry["expires"].as_i64()?,
-        }),
-        _ => return None,
-    };
-    Some(serde_json::json!({
-        "integrationID": provider,
-        "label": "Imported from OpenCode",
-        "value": value,
-        "activate": true,
-    }))
+/// Explicitly import the local OpenCode CLI's model settings and credentials.
+/// The report contains safe counts, source paths and preserved conflicts only.
+pub fn import_opencode_login(env: &Env) -> Result<crate::opencode_import::ImportReport, String> {
+    crate::opencode_import::import(env)
 }
 
 /// Deploy the bundled skill packs (Tauri resources) into the app-private
@@ -798,10 +711,7 @@ pub fn workspace_skill_names(env: &Env) -> Result<Vec<String>, String> {
 /// The workspace copy is dropped once the profile copy is in place: leaving both
 /// would give OpenCode two skills with the same name, and it then picks whichever
 /// it scanned last. Restarts the sidecar when anything moved; returns the names.
-pub fn adopt_workspace_skills(
-    env: &Env,
-    known: Vec<String>,
-) -> Result<Vec<String>, String> {
+pub fn adopt_workspace_skills(env: &Env, known: Vec<String>) -> Result<Vec<String>, String> {
     let dst_root = user_skills_dir(env)?;
     let mut adopted = Vec::new();
     for src in workspace_skill_dirs(&workspace_dir(env)?) {
@@ -913,7 +823,12 @@ pub fn login_shell_path() -> Option<String> {
         .get_or_init(|| {
             let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
             let mut child = quiet_command(&shell)
-                .args(["-l", "-i", "-c", r#"printf '\n__OSD_PATH__%s__OSD_END__\n' "$PATH""#])
+                .args([
+                    "-l",
+                    "-i",
+                    "-c",
+                    r#"printf '\n__OSD_PATH__%s__OSD_END__\n' "$PATH""#,
+                ])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
@@ -983,7 +898,11 @@ pub fn enriched_path() -> String {
 /// reach one: OpenCode spawning an MCP server by path, or a synchronous probe.
 pub fn sidecar_bin(name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    let file = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
     let bin = exe.parent()?.join(file);
     bin.exists().then_some(bin)
 }
@@ -1445,6 +1364,12 @@ fn spawn_sidecar(env: &Env, port: u16, generation: u64) -> Result<Child, String>
     crate::agent_config::migrate_project(&workspace)?;
     quarantine_unreadable_configs(env);
     crate::agent_config::initialize(env)?;
+    if let Err(error) = crate::model_settings::sync_from_local_if_enabled(env, true) {
+        crate::debug_log::append(
+            env,
+            &format!("initial local opencode sync skipped: {error}"),
+        );
+    }
     crate::agent_config::protect_existing(env)?;
     crate::harness::upgrade_harness(env, &workspace);
     for d in [&cfg, &data, &cache, &state_dir] {
@@ -1454,7 +1379,10 @@ fn spawn_sidecar(env: &Env, port: u16, generation: u64) -> Result<Child, String>
     // history in place: without a complete copy there is no way back, so no copy
     // means no start.
     match crate::history_backup::back_up_opencode_1(&root) {
-        Ok(Some(dir)) => crate::debug_log::append(env, &format!("OpenCode 1 history copied to {}", dir.display())),
+        Ok(Some(dir)) => crate::debug_log::append(
+            env,
+            &format!("OpenCode 1 history copied to {}", dir.display()),
+        ),
         Ok(None) => {}
         Err(e) => {
             crate::debug_log::append(env, &format!("OpenCode 1 history backup failed: {e}"));
@@ -1522,8 +1450,7 @@ fn spawn_sidecar(env: &Env, port: u16, generation: u64) -> Result<Child, String>
     // Rename the legacy browser MCP id, then hide the incompatible user skill
     // with that old name while the official connector is configured.
     let existing = std::fs::read_to_string(&cfg_file).unwrap_or_default();
-    let close_legacy_browser =
-        crate::opencode_config::browser_uses_legacy_namespace(&existing);
+    let close_legacy_browser = crate::opencode_config::browser_uses_legacy_namespace(&existing);
     if let Some(migrated) = crate::opencode_config::migrate_browser_integration(&existing) {
         write_atomic(&cfg_file, &migrated)?;
         if close_legacy_browser {
@@ -1555,7 +1482,9 @@ fn spawn_sidecar(env: &Env, port: u16, generation: u64) -> Result<Child, String>
         if let Some(updated) = crate::opencode_config::seed_compaction(&existing) {
             write_atomic(&cfg_file, &updated)?;
         }
-        let global_memory = global_memory_file(env)?.to_string_lossy().replace('\\', "/");
+        let global_memory = global_memory_file(env)?
+            .to_string_lossy()
+            .replace('\\', "/");
         let existing = std::fs::read_to_string(&cfg_file).unwrap_or_default();
         // Absent `instructions` means a fresh profile: switch memory on. A
         // config that already lists instructions is the user's, left alone.
@@ -1576,7 +1505,9 @@ fn spawn_sidecar(env: &Env, port: u16, generation: u64) -> Result<Child, String>
     {
         let existing = std::fs::read_to_string(&cfg_file).unwrap_or_default();
         let path_str = osd_plugin.map(|p| p.to_string_lossy().replace('\\', "/"));
-        if let Some(updated) = crate::opencode_config::ensure_osd_plugin(&existing, path_str.as_deref()) {
+        if let Some(updated) =
+            crate::opencode_config::ensure_osd_plugin(&existing, path_str.as_deref())
+        {
             write_atomic(&cfg_file, &updated)?;
         }
     }
@@ -1613,7 +1544,7 @@ fn spawn_sidecar(env: &Env, port: u16, generation: u64) -> Result<Child, String>
     .env("XDG_STATE_HOME", state_dir.to_string_lossy().to_string())
     .env("OPENCODE_CONFIG_DIR", crate::agent_config::profile_dir(env))
     .env("OPENCODE_CONFIG", crate::agent_config::config_file(env))
-        .env_remove("OPENCODE_CONFIG_CONTENT")
+    .env_remove("OPENCODE_CONFIG_CONTENT")
     .env("OPENCODE_CONFIG_PROJECT_DISABLE", "1")
     .env("OPENCODE_DISABLE_CLAUDE_CODE", "1")
     .env("HOME", home)
@@ -1663,6 +1594,12 @@ fn spawn_sidecar(env: &Env, port: u16, generation: u64) -> Result<Child, String>
             dir.to_string_lossy().to_string(),
         );
     }
+    if let Ok(gateway_file) = crate::gateway::gateway_file(env) {
+        cmd.env(
+            "OPENSCIENCE_GATEWAY_FILE",
+            gateway_file.to_string_lossy().to_string(),
+        );
+    }
     // Apply the network-proxy setting so provider logins and API calls work
     // where direct connections are blocked (see resolve_proxy_env).
     let (proxy_mode, proxy_url) = read_proxy_setting(env);
@@ -1672,8 +1609,8 @@ fn spawn_sidecar(env: &Env, port: u16, generation: u64) -> Result<Child, String>
     *SIDECAR_PROXY.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(effective_proxy(&proxy_mode, &proxy_url).unwrap_or_default());
 
-    let mut child = spawn_tied_to_our_lifetime(cmd)
-        .map_err(|e| format!("failed to spawn opencode: {e}"))?;
+    let mut child =
+        spawn_tied_to_our_lifetime(cmd).map_err(|e| format!("failed to spawn opencode: {e}"))?;
     // Drain stderr so the child's pipe never fills, AND record the failure
     // signals we used to discard. When the ad-hoc-signed sidecar dies during
     // bootstrap (TCC denial, config-merge abort, panic) the only symptom was a
@@ -1692,6 +1629,14 @@ fn spawn_sidecar(env: &Env, port: u16, generation: u64) -> Result<Child, String>
         let env = env.clone();
         std::thread::spawn(move || {
             drain_stderr(&env, stderr);
+            let _transition = match env.runtime().transition.lock() {
+                Ok(lock) => lock,
+                Err(_) => return,
+            };
+            let _execution = match workflow_execution_lock(env.runtime()) {
+                Ok(lock) => lock,
+                Err(_) => return,
+            };
             let status = {
                 let mut lifecycle = match env.runtime().lifecycle.lock() {
                     Ok(l) => l,
@@ -1719,6 +1664,7 @@ fn spawn_sidecar(env: &Env, port: u16, generation: u64) -> Result<Child, String>
                 });
                 status
             };
+            fence_workflows(env.runtime());
             crate::debug_log::append(
                 &env,
                 &format!("[opencode] terminated: {}", describe_exit(status)),
@@ -1879,6 +1825,13 @@ fn ssh_config_path(env: &Env) -> Option<PathBuf> {
 /// covers the complete state transition, and URL is cleared before spawning so
 /// a failed restart can never leave a stale "running" marker behind.
 pub(crate) fn restart_sidecar_if_running(env: &Env) -> Result<Option<String>, String> {
+    let _transition = env
+        .runtime()
+        .transition
+        .lock()
+        .map_err(|_| "Runtime transition lock failed")?;
+    let _execution = workflow_execution_lock(env.runtime())?;
+    fence_workflows(env.runtime());
     let mut lifecycle = env.runtime().lifecycle.lock().unwrap();
     let Some(child) = lifecycle.child.take() else {
         lifecycle.url = None;
@@ -1894,6 +1847,7 @@ pub(crate) fn restart_sidecar_if_running(env: &Env) -> Result<Option<String>, St
     let url = format!("http://127.0.0.1:{port}");
     lifecycle.child = Some(child);
     lifecycle.url = Some(url.clone());
+    restore_workflows_when_ready(env, lifecycle.generation, &url);
     Ok(Some(url))
 }
 
@@ -1901,10 +1855,19 @@ pub(crate) fn restart_sidecar_if_running(env: &Env) -> Result<Option<String>, St
 /// skill-pack deployment + process spawn at startup must not block the UI
 /// thread while the first window paints.
 pub fn start_runtime(env: &Env) -> Result<String, String> {
-    let mut lifecycle = env.runtime().lifecycle.lock().unwrap();
+    let _transition = env
+        .runtime()
+        .transition
+        .lock()
+        .map_err(|_| "Runtime transition lock failed")?;
+    let lifecycle = env.runtime().lifecycle.lock().unwrap();
     if let (Some(_), Some(url)) = (&lifecycle.child, &lifecycle.url) {
         return Ok(url.clone());
     }
+    drop(lifecycle);
+    let _execution = workflow_execution_lock(env.runtime())?;
+    fence_workflows(env.runtime());
+    let mut lifecycle = env.runtime().lifecycle.lock().unwrap();
     // Repair any impossible partial state left by an older build or a failed
     // transition before attempting a fresh start.
     if let Some(child) = lifecycle.child.take() {
@@ -1921,6 +1884,7 @@ pub fn start_runtime(env: &Env) -> Result<String, String> {
     let url = format!("http://127.0.0.1:{port}");
     lifecycle.child = Some(child);
     lifecycle.url = Some(url.clone());
+    restore_workflows_when_ready(env, lifecycle.generation, &url);
     Ok(url)
 }
 
@@ -1985,9 +1949,75 @@ fn answers_http(base: &str) -> bool {
         .is_ok()
 }
 
+fn restore_workflows_when_ready(env: &Env, generation: u64, base: &str) {
+    let env = env.clone();
+    let base = base.to_owned();
+    std::thread::spawn(move || {
+        let Ok(client) = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(1))
+            .build()
+        else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        loop {
+            let ready = client
+                .get(format!("{base}/api/info"))
+                .basic_auth("opencode", Some(server_password()))
+                .send()
+                .is_ok_and(|response| response.status().is_success());
+            {
+                let Ok(_transition) = env.runtime().transition.lock() else {
+                    return;
+                };
+                let current = {
+                    let Ok(lifecycle) = env.runtime().lifecycle.lock() else {
+                        return;
+                    };
+                    lifecycle.generation == generation
+                        && lifecycle.child.is_some()
+                        && lifecycle.url.as_deref() == Some(&base)
+                };
+                if !current {
+                    return;
+                }
+                if ready {
+                    match crate::workflow_runtime::restore(&env) {
+                        Ok(true) => return,
+                        Ok(false) => {}
+                        Err(error) => {
+                            crate::debug_log::append(
+                                &env,
+                                &format!("Workflow restore failed: {error}"),
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                crate::debug_log::append(
+                    &env,
+                    "Workflow restore postponed: OpenCode did not become ready",
+                );
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(350));
+        }
+    });
+}
+
 /// Kill and respawn unconditionally, for a deliberate restart (a new model
 /// catalog to load). The reconnect loop uses `restart_wedged_runtime`.
 pub fn restart_runtime(env: &Env) -> Result<String, String> {
+    let _transition = env
+        .runtime()
+        .transition
+        .lock()
+        .map_err(|_| "Runtime transition lock failed")?;
+    let _execution = workflow_execution_lock(env.runtime())?;
+    fence_workflows(env.runtime());
     let mut lifecycle = env.runtime().lifecycle.lock().unwrap();
     if let Some(child) = lifecycle.child.take() {
         kill_and_reap(child);
@@ -2001,6 +2031,7 @@ pub fn restart_runtime(env: &Env) -> Result<String, String> {
     let url = format!("http://127.0.0.1:{port}");
     lifecycle.child = Some(child);
     lifecycle.url = Some(url.clone());
+    restore_workflows_when_ready(env, lifecycle.generation, &url);
     crate::debug_log::append(env, &format!("runtime force-restarted on {url}"));
     Ok(url)
 }
@@ -2109,10 +2140,7 @@ pub fn mark_session(env: &Env, session_id: String) -> Result<(), String> {
 /// Create a new dated folder `<base>/sessions/<name>` and switch to it. `name`
 /// is a single path segment (the frontend supplies a timestamp); rejects
 /// separators.
-pub fn new_dated_workspace(
-    env: &Env,
-    name: String,
-) -> Result<String, String> {
+pub fn new_dated_workspace(env: &Env, name: String) -> Result<String, String> {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
         return Err("invalid folder name".into());
     }
@@ -2152,8 +2180,8 @@ fn safe_file_stem(title: &str, fallback: &str) -> String {
     }
     // Windows refuses these device names whatever the extension.
     const RESERVED: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     if RESERVED.iter().any(|r| capped.eq_ignore_ascii_case(r)) {
         return format!("{capped}-");
@@ -2191,19 +2219,19 @@ pub fn write_export_file(
 
 /// Kill the bundled OpenCode if running.
 pub fn stop_runtime(state: &RuntimeState) {
+    let _transition = state.transition.lock().unwrap();
+    let _execution = workflow_execution_lock(state).unwrap();
+    fence_workflows(state);
     let mut lifecycle = state.lifecycle.lock().unwrap();
     if let Some(child) = lifecycle.child.take() {
         kill_and_reap(child);
     }
     lifecycle.url = None;
+    lifecycle.generation += 1;
 }
 
 pub fn kill_child(state: &RuntimeState) {
-    let mut lifecycle = state.lifecycle.lock().unwrap();
-    if let Some(child) = lifecycle.child.take() {
-        kill_and_reap(child);
-    }
-    lifecycle.url = None;
+    stop_runtime(state);
 }
 
 #[cfg(all(test, unix))]
@@ -2232,10 +2260,28 @@ mod shell_path_tests {
 }
 
 #[cfg(test)]
+pub(crate) fn set_test_sidecar(env: &crate::env::Env, url: &str, child: Child) {
+    let mut lifecycle = env.runtime().lifecycle.lock().unwrap();
+    lifecycle.child = Some(child);
+    lifecycle.url = Some(url.to_string());
+    lifecycle.started_at = Some(now_ms());
+}
+
+#[cfg(test)]
+pub(crate) fn kill_test_sidecar(env: &crate::env::Env) {
+    let mut lifecycle = env.runtime().lifecycle.lock().unwrap();
+    if let Some(mut child) = lifecycle.child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    lifecycle.url = None;
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
-        base_workspace_dir, credential_body, ensure_base_layout, normalize_proxy_bypass,
-        proxy_setting_file, prune_stale_skills, random_hex, read_proxy_bypass, read_proxy_setting,
+        base_workspace_dir, ensure_base_layout, normalize_proxy_bypass, proxy_setting_file,
+        prune_stale_skills, random_hex, read_proxy_bypass, read_proxy_setting,
         remove_key_from_config, resolve_proxy_env, set_workspace_base, skill_name_from_markdown,
         sync_skill_pack, validate_proxy_url, workspace_dir, workspace_skill_dirs,
     };
@@ -2271,7 +2317,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn sidecar_stderr_splits_on_carriage_returns_and_survives_chunk_boundaries() {
         // The old drain split on BOTH \n and \r; a rewrite that only split on
@@ -2299,19 +2344,25 @@ mod tests {
             .filter_map(|l| l.split_once("[opencode] ").map(|(_, t)| t.to_string()))
             .collect();
         assert!(lines.iter().any(|l| l == "ready"), "{lines:?}");
-        assert!(lines.iter().any(|l| l == "step 1"), "a \\r must end a line: {lines:?}");
+        assert!(
+            lines.iter().any(|l| l == "step 1"),
+            "a \\r must end a line: {lines:?}"
+        );
         assert!(lines.iter().any(|l| l == "step 2"), "{lines:?}");
         assert!(lines.iter().any(|l| l == "done"), "{lines:?}");
-        assert!(!log.contains('\u{fffd}'), "a split character was mangled:\n{log}");
+        assert!(
+            !log.contains('\u{fffd}'),
+            "a split character was mangled:\n{log}"
+        );
         // The straddling character survived intact, on its own line.
         assert!(lines.iter().any(|l| l.ends_with('数')), "{lines:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
-
     /// A temp runtime profile: returns (env, dir). The caller removes the dir.
     fn temp_env(tag: &str) -> (crate::env::Env, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("os-{tag}-{}-{}", std::process::id(), random_hex(4)));
+        let dir =
+            std::env::temp_dir().join(format!("os-{tag}-{}-{}", std::process::id(), random_hex(4)));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         (
@@ -2320,9 +2371,12 @@ mod tests {
         )
     }
 
-    /// Puts a stand-in process in the lifecycle as the "running sidecar".
+    /// Puts a live child process in the lifecycle as the running test sidecar.
     fn fake_sidecar(env: &crate::env::Env, url: &str, started_at: u64) {
-        let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         let mut lifecycle = env.runtime().lifecycle.lock().unwrap();
         lifecycle.child = Some(child);
         lifecycle.url = Some(url.to_string());
@@ -2434,11 +2488,18 @@ mod tests {
 
         // The original bytes survive, byte for byte, under a name that says why.
         assert_eq!(fs::read_to_string(&aside).unwrap(), broken);
-        assert!(aside.to_string_lossy().contains(".broken-"), "{}", aside.display());
+        assert!(
+            aside.to_string_lossy().contains(".broken-"),
+            "{}",
+            aside.display()
+        );
         // What is left in place parses, which is all the startup sequence needs
         // to re-seed every setting this app owns.
         let rebuilt = fs::read_to_string(&cfg).unwrap();
-        assert!(crate::opencode_config::config_is_readable(&rebuilt), "{rebuilt}");
+        assert!(
+            crate::opencode_config::config_is_readable(&rebuilt),
+            "{rebuilt}"
+        );
 
         // The user is told once, with the path, and never again.
         let notice = super::take_config_quarantine_notice(&env).expect("a notice was left");
@@ -2462,7 +2523,9 @@ mod tests {
         let moved = super::quarantine_unreadable_configs(&env);
 
         assert_eq!(moved.len(), 1, "only the broken one: {moved:?}");
-        assert!(moved[0].to_string_lossy().contains("opencode.jsonc.broken-"));
+        assert!(moved[0]
+            .to_string_lossy()
+            .contains("opencode.jsonc.broken-"));
         // The good file is untouched, the broken one replaced by a readable stub.
         assert_eq!(
             fs::read_to_string(cfgdir.join("opencode.json")).unwrap(),
@@ -2530,10 +2593,22 @@ mod tests {
 
         let tail = env.runtime().stderr_tail.lock().unwrap().clone();
         let reason = super::reason_from_stderr(&tail).expect("a reason");
-        assert!(reason.starts_with("Error: Configuration is invalid at /x/opencode.json"), "{reason}");
-        assert!(reason.contains("Expected string"), "the detail line too: {reason}");
-        assert!(!reason.contains("starting"), "unrelated log must not ride along: {reason}");
-        assert!(!reason.contains('\u{1b}'), "escape codes reached the UI: {reason:?}");
+        assert!(
+            reason.starts_with("Error: Configuration is invalid at /x/opencode.json"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("Expected string"),
+            "the detail line too: {reason}"
+        );
+        assert!(
+            !reason.contains("starting"),
+            "unrelated log must not ride along: {reason}"
+        );
+        assert!(
+            !reason.contains('\u{1b}'),
+            "escape codes reached the UI: {reason:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2542,7 +2617,10 @@ mod tests {
     #[test]
     fn a_reason_without_a_headline_falls_back_and_stays_bounded() {
         let lines: Vec<String> = vec!["warming up".into(), "killed by the OS".into()];
-        assert_eq!(super::reason_from_stderr(&lines).as_deref(), Some("killed by the OS"));
+        assert_eq!(
+            super::reason_from_stderr(&lines).as_deref(),
+            Some("killed by the OS")
+        );
         assert_eq!(super::reason_from_stderr(&[]), None);
         assert_eq!(super::reason_from_stderr(&["".to_string()]), None);
 
@@ -2570,7 +2648,11 @@ mod tests {
     /// never built the app, which is the only reason the end-to-end test skips.
     fn link_real_sidecar() -> Option<PathBuf> {
         let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-        let name = if cfg!(windows) { "opencode.exe" } else { "opencode" };
+        let name = if cfg!(windows) {
+            "opencode.exe"
+        } else {
+            "opencode"
+        };
         let beside = exe_dir.join(name);
         if beside.exists() {
             return Some(beside);
@@ -2608,8 +2690,11 @@ mod tests {
         let ws = dir.join("ws");
         fs::create_dir_all(&ws).unwrap();
         fs::create_dir_all(dir.join("runtime")).unwrap();
-        fs::write(dir.join("runtime/active-workspace.txt"), ws.to_string_lossy().as_bytes())
-            .unwrap();
+        fs::write(
+            dir.join("runtime/active-workspace.txt"),
+            ws.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
 
         // The failure as reported: a config truncated mid-write. Verified
         // separately against this binary — it exits with "Config file … is not
@@ -2692,8 +2777,11 @@ mod tests {
         let ws = dir.join("ws");
         fs::create_dir_all(&ws).unwrap();
         fs::create_dir_all(dir.join("runtime")).unwrap();
-        fs::write(dir.join("runtime/active-workspace.txt"), ws.to_string_lossy().as_bytes())
-            .unwrap();
+        fs::write(
+            dir.join("runtime/active-workspace.txt"),
+            ws.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
         let cfg = dir.join("runtime/xdg-config/opencode/opencode.json");
         fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         // Valid JSON, wrong type — `model` must be a string.
@@ -2701,7 +2789,10 @@ mod tests {
 
         super::start_runtime(&env).expect("the runtime starts");
         let url = super::sidecar_url(env.runtime()).expect("a running runtime has a url");
-        let client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
         let mut up = false;
         for _ in 0..80 {
             std::thread::sleep(std::time::Duration::from_millis(250));
@@ -2726,7 +2817,10 @@ mod tests {
             .unwrap()
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().contains(".broken-"));
-        assert!(!quarantined, "a config this app can read must not be moved aside");
+        assert!(
+            !quarantined,
+            "a config this app can read must not be moved aside"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2763,32 +2857,8 @@ mod tests {
     }
 
     #[test]
-    fn an_opencode_1_login_becomes_opencode_2_credentials() {
-        let key = serde_json::json!({ "type": "api", "key": "sk-1" });
-        assert_eq!(
-            credential_body("openai", &key, None),
-            Some(serde_json::json!({
-                "integrationID": "openai",
-                "label": "Imported from OpenCode",
-                "value": { "type": "key", "key": "sk-1" },
-                "activate": true,
-            }))
-        );
-        let oauth = serde_json::json!({ "type": "oauth", "refresh": "r", "access": "a", "expires": 5 });
-        assert_eq!(
-            credential_body("anthropic", &oauth, Some("claude")).unwrap()["value"],
-            serde_json::json!({ "type": "oauth", "methodID": "claude", "refresh": "r", "access": "a", "expires": 5 })
-        );
-        // No method to name, or a kind OpenCode 2 has no counterpart for.
-        assert_eq!(credential_body("anthropic", &oauth, None), None);
-        assert_eq!(credential_body("x", &serde_json::json!({ "type": "wellknown", "key": "k" }), None), None);
-        assert_eq!(credential_body("x", &serde_json::json!("not an entry"), None), None);
-    }
-
-    #[test]
     fn base_layout_has_separate_project_and_session_collections() {
-        let root =
-            std::env::temp_dir().join(format!("os-workspace-layout-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("os-workspace-layout-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
 
         assert_eq!(ensure_base_layout(root.clone()).unwrap(), root);
@@ -2815,7 +2885,10 @@ mod tests {
             fs::read_to_string(dir.join("runtime/active-workspace.txt")).unwrap(),
             selected
         );
-        assert_eq!(super::workspace_dir(&env).unwrap(), std::path::PathBuf::from(&selected));
+        assert_eq!(
+            super::workspace_dir(&env).unwrap(),
+            std::path::PathBuf::from(&selected)
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -2845,8 +2918,14 @@ mod tests {
         .unwrap();
 
         assert_eq!(workspace_dir(&env).unwrap(), opened);
-        assert!(!opened.join("projects").exists(), "the user's folder was written into");
-        assert!(!opened.join("sessions").exists(), "the user's folder was written into");
+        assert!(
+            !opened.join("projects").exists(),
+            "the user's folder was written into"
+        );
+        assert!(
+            !opened.join("sessions").exists(),
+            "the user's folder was written into"
+        );
 
         // The base folder does have them — that is where the collections live,
         // and it repairs them itself if one goes missing.
@@ -2879,10 +2958,14 @@ mod tests {
     fn proxy_env_modes() {
         let none = resolve_proxy_env("none", "", &[]);
         assert!(none.iter().any(|(k, v)| *k == "NO_PROXY" && v == "*"));
-        assert!(none.iter().any(|(k, v)| *k == "HTTPS_PROXY" && v.is_empty()));
+        assert!(none
+            .iter()
+            .any(|(k, v)| *k == "HTTPS_PROXY" && v.is_empty()));
 
         let custom = resolve_proxy_env("custom", "http://127.0.0.1:7890", &["deepseek.com".into()]);
-        assert!(custom.iter().any(|(k, v)| *k == "HTTPS_PROXY" && v == "http://127.0.0.1:7890"));
+        assert!(custom
+            .iter()
+            .any(|(k, v)| *k == "HTTPS_PROXY" && v == "http://127.0.0.1:7890"));
         assert!(custom
             .iter()
             .any(|(k, v)| *k == "NO_PROXY" && v == "localhost,127.0.0.1,::1,deepseek.com"));
@@ -2899,14 +2982,24 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(got, vec!["deepseek.com", "moonshot.cn", "10.0.0.5"]);
-        for bad in ["https://api.deepseek.com", "api.deepseek.com:443", "*.cn", "a b", "a/b", "a..b"] {
+        for bad in [
+            "https://api.deepseek.com",
+            "api.deepseek.com:443",
+            "*.cn",
+            "a b",
+            "a/b",
+            "a..b",
+        ] {
             assert!(normalize_proxy_bypass(&[bad.into()]).is_err(), "{bad}");
         }
     }
 
     #[test]
     fn the_default_bypass_list_is_valid_and_has_no_repeats() {
-        let defaults: Vec<String> = super::DEFAULT_PROXY_BYPASS.iter().map(|h| h.to_string()).collect();
+        let defaults: Vec<String> = super::DEFAULT_PROXY_BYPASS
+            .iter()
+            .map(|h| h.to_string())
+            .collect();
         assert_eq!(normalize_proxy_bypass(&defaults).unwrap(), defaults);
     }
 
@@ -2919,8 +3012,14 @@ mod tests {
         let path = proxy_setting_file(&env).unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "custom http://127.0.0.1:1087\nbypass ").unwrap();
-        assert!(read_proxy_bypass(&env).is_empty(), "a cleared list stays cleared");
-        assert_eq!(read_proxy_setting(&env), ("custom".into(), "http://127.0.0.1:1087".into()));
+        assert!(
+            read_proxy_bypass(&env).is_empty(),
+            "a cleared list stays cleared"
+        );
+        assert_eq!(
+            read_proxy_setting(&env),
+            ("custom".into(), "http://127.0.0.1:1087".into())
+        );
         fs::write(&path, "custom http://127.0.0.1:1087").unwrap(); // saved before this setting existed
         assert!(read_proxy_bypass(&env).contains(&"deepseek.com".to_string()));
         let _ = fs::remove_dir_all(&dir);
@@ -2942,7 +3041,10 @@ mod tests {
         prune_stale_skills(&dst, &bundled);
 
         assert!(dst.join("remote-compute").is_dir(), "bundled skill kept");
-        assert!(!dst.join("hpc-slurm").exists(), "stale renamed skill removed");
+        assert!(
+            !dst.join("hpc-slurm").exists(),
+            "stale renamed skill removed"
+        );
         assert!(dst.join("notes").is_dir(), "non-skill dir left alone");
         let _ = fs::remove_dir_all(&dst);
     }
@@ -2980,7 +3082,10 @@ mod tests {
         // Not a skill file, or a name that cannot be a directory.
         assert_eq!(skill_name_from_markdown("# just markdown\n"), None);
         assert_eq!(skill_name_from_markdown("---\ndescription: x\n---\n"), None);
-        assert_eq!(skill_name_from_markdown("---\nname: ../escape\n---\n"), None);
+        assert_eq!(
+            skill_name_from_markdown("---\nname: ../escape\n---\n"),
+            None
+        );
         assert_eq!(skill_name_from_markdown("---\nname: sub/dir\n---\n"), None);
         assert_eq!(skill_name_from_markdown("---\nname: .hidden\n---\n"), None);
         assert_eq!(skill_name_from_markdown("---\nname:\n---\n"), None);
@@ -3020,9 +3125,15 @@ mod tests {
         // auth.json) — it must be unreadable to other users even when the
         // sidecar later rewrites files inside with a default umask.
         super::tighten_private(&dir);
-        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         super::tighten_private(&cfg);
-        assert_eq!(fs::metadata(&cfg).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&cfg).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3108,15 +3219,30 @@ mod tests {
 
         sync_skill_pack(&src, &dst).unwrap();
 
-        assert_eq!(fs::read_to_string(dst.join("paper-writer/SKILL.md")).unwrap(), "v2");
+        assert_eq!(
+            fs::read_to_string(dst.join("paper-writer/SKILL.md")).unwrap(),
+            "v2"
+        );
         assert_eq!(
             fs::read_to_string(dst.join("paper-writer/references/guide.md")).unwrap(),
             "ref"
         );
-        assert!(!dst.join("paper-writer/obsolete.md").exists(), "stale file must be gone");
-        assert_eq!(fs::read_to_string(dst.join("my-skill/SKILL.md")).unwrap(), "user");
-        assert!(!dst.join(".commit").exists(), "top-level files are not skills");
-        assert!(!dst.join("placeholder").exists(), "dirs without SKILL.md are not skills");
+        assert!(
+            !dst.join("paper-writer/obsolete.md").exists(),
+            "stale file must be gone"
+        );
+        assert_eq!(
+            fs::read_to_string(dst.join("my-skill/SKILL.md")).unwrap(),
+            "user"
+        );
+        assert!(
+            !dst.join(".commit").exists(),
+            "top-level files are not skills"
+        );
+        assert!(
+            !dst.join("placeholder").exists(),
+            "dirs without SKILL.md are not skills"
+        );
 
         fs::remove_dir_all(&tmp).unwrap();
     }
@@ -3150,6 +3276,9 @@ pub fn remove_config_entry(env: &Env, section: String, key: String) -> Result<()
     let out = remove_key_from_config(&text, &section, &key)?;
     write_atomic(&path, &out)?;
     tighten_private(&path);
+    if section == "provider" {
+        crate::model_settings::push_current_to_local_if_enabled(env);
+    }
     // No restart: OpenCode 2 watches its config and applies the edit itself.
     Ok(())
 }
@@ -3165,7 +3294,9 @@ fn remove_key_from_config(text: &str, section: &str, key: &str) -> Result<String
         .map(|p| p.remove(key).is_some())
         .unwrap_or(false);
     if !removed {
-        return Err(format!("\"{key}\" is not in the config's {section} section"));
+        return Err(format!(
+            "\"{key}\" is not in the config's {section} section"
+        ));
     }
     serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())
 }
@@ -3185,14 +3316,16 @@ pub fn get_default_model(env: &Env) -> Result<Option<String>, String> {
 pub fn set_default_model(env: &Env, model: String) -> Result<(), String> {
     let path = effective_config_file(env)?;
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let updated = crate::opencode_config::set_default_model(&existing, &model).ok_or_else(|| {
-        format!(
-            "{} could not be parsed, so it was left untouched — fix the JSON and try again",
-            path.display()
-        )
-    })?;
+    let updated =
+        crate::opencode_config::set_default_model(&existing, &model).ok_or_else(|| {
+            format!(
+                "{} could not be parsed, so it was left untouched — fix the JSON and try again",
+                path.display()
+            )
+        })?;
     write_atomic(&path, &updated)?;
     tighten_private(&path);
+    crate::model_settings::push_current_to_local_if_enabled(env);
     // No restart: OpenCode 2 applies the edit within a second, and a restart
     // would cut every running turn short.
     Ok(())
@@ -3225,16 +3358,26 @@ pub fn patch_agent_config(env: &Env, patch: serde_json::Value) -> Result<(), Str
         &serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?,
     )?;
     tighten_private(&path);
+    crate::model_settings::push_current_to_local_if_enabled(env);
     if config != before_protection {
         if let Some(url) = restart_sidecar_if_running(env)? {
             // Settings refresh their provider/MCP inventories immediately.
             // Return only when the replacement process accepts those requests.
-            let client = reqwest::blocking::Client::builder().no_proxy()
-                .timeout(std::time::Duration::from_secs(1)).build().map_err(|_| "could not check the restarted agent runtime")?;
+            let client = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(1))
+                .build()
+                .map_err(|_| "could not check the restarted agent runtime")?;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             loop {
-                if client.get(format!("{url}/api/info")).basic_auth("opencode", Some(server_password()))
-                    .send().is_ok_and(|response| response.status().is_success()) { break; }
+                if client
+                    .get(format!("{url}/api/info"))
+                    .basic_auth("opencode", Some(server_password()))
+                    .send()
+                    .is_ok_and(|response| response.status().is_success())
+                {
+                    break;
+                }
                 if std::time::Instant::now() >= deadline {
                     return Err("Agent settings were saved, but the restarted runtime is not ready yet. Try reconnecting.".into());
                 }
@@ -3279,7 +3422,9 @@ fn memory_file(env: &Env, scope: &str, directory: Option<&str>) -> Result<PathBu
     match scope {
         "global" => global_memory_file(env),
         "project" => {
-            let dir = directory.filter(|d| !d.is_empty()).ok_or("no project folder")?;
+            let dir = directory
+                .filter(|d| !d.is_empty())
+                .ok_or("no project folder")?;
             Ok(PathBuf::from(dir).join(crate::opencode_config::PROJECT_MEMORY_FILE))
         }
         other => Err(format!("unknown memory scope \"{other}\"")),
@@ -3288,11 +3433,7 @@ fn memory_file(env: &Env, scope: &str, directory: Option<&str>) -> Result<PathBu
 
 /// Read a memory layer. A file that was never written reads as empty — the
 /// editor opens blank rather than erroring.
-pub fn read_memory(
-    env: &Env,
-    scope: String,
-    directory: Option<String>,
-) -> Result<String, String> {
+pub fn read_memory(env: &Env, scope: String, directory: Option<String>) -> Result<String, String> {
     let path = memory_file(env, &scope, directory.as_deref())?;
     Ok(std::fs::read_to_string(path).unwrap_or_default())
 }
@@ -3346,18 +3487,19 @@ pub fn append_memory(
 
 /// Whether the memory layers are currently applied to conversations.
 pub fn get_memory_enabled(env: &Env) -> Result<bool, String> {
-    let global = global_memory_file(env)?.to_string_lossy().replace('\\', "/");
+    let global = global_memory_file(env)?
+        .to_string_lossy()
+        .replace('\\', "/");
     let existing = std::fs::read_to_string(effective_config_file(env)?).unwrap_or_default();
     Ok(crate::opencode_config::memory_enabled(&existing, &global))
 }
 
 /// Apply or stop applying the memory layers. OpenCode 2 picks the config edit up
 /// itself; instructions are read when a session's context is built.
-pub fn set_memory_enabled(
-    env: &Env,
-    enabled: bool,
-) -> Result<(), String> {
-    let global = global_memory_file(env)?.to_string_lossy().replace('\\', "/");
+pub fn set_memory_enabled(env: &Env, enabled: bool) -> Result<(), String> {
+    let global = global_memory_file(env)?
+        .to_string_lossy()
+        .replace('\\', "/");
     let path = effective_config_file(env)?;
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
     let Some(updated) = crate::opencode_config::set_memory_enabled(&existing, &global, enabled)
@@ -3366,6 +3508,7 @@ pub fn set_memory_enabled(
     };
     write_atomic(&path, &updated)?;
     tighten_private(&path);
+    crate::model_settings::push_current_to_local_if_enabled(env);
     // No restart: OpenCode 2 applies the edit within a second, and a restart
     // would cut every running turn short.
     Ok(())
@@ -3404,6 +3547,7 @@ fn write_agent_config(env: &Env, rewrite: impl FnOnce(&str) -> String) -> Result
     }
     write_atomic(&path, &updated)?;
     tighten_private(&path);
+    crate::model_settings::push_current_to_local_if_enabled(env);
     // No restart: OpenCode 2 applies the edit within a second, and a restart
     // would cut every running turn short.
     Ok(())
@@ -3411,26 +3555,26 @@ fn write_agent_config(env: &Env, rewrite: impl FnOnce(&str) -> String) -> Result
 
 /// Pin one agent to its own model, or clear the override with an empty model.
 /// Restarts the sidecar: agent definitions are built when it loads its config.
-pub fn set_agent_model(
-    env: &Env,
-    agent: String,
-    model: String,
-) -> Result<(), String> {
+pub fn set_agent_model(env: &Env, agent: String, model: String) -> Result<(), String> {
     write_agent_config(env, |existing| {
-        let want = if model.is_empty() { None } else { Some(model.as_str()) };
+        let want = if model.is_empty() {
+            None
+        } else {
+            Some(model.as_str())
+        };
         crate::opencode_config::set_agent_model(existing, &agent, want)
     })
 }
 
 /// Pin one agent to a reasoning-effort variant, or clear it with an empty string.
 /// Restarts the sidecar for the same reason `set_agent_model` does.
-pub fn set_agent_variant(
-    env: &Env,
-    agent: String,
-    variant: String,
-) -> Result<(), String> {
+pub fn set_agent_variant(env: &Env, agent: String, variant: String) -> Result<(), String> {
     write_agent_config(env, |existing| {
-        let want = if variant.is_empty() { None } else { Some(variant.as_str()) };
+        let want = if variant.is_empty() {
+            None
+        } else {
+            Some(variant.as_str())
+        };
         crate::opencode_config::set_agent_variant(existing, &agent, want)
     })
 }
@@ -3478,11 +3622,11 @@ pub fn set_proxy_setting(
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&path, format!("{line}\nbypass {}", bypass.join(","))).map_err(|e| e.to_string())?;
+    std::fs::write(&path, format!("{line}\nbypass {}", bypass.join(",")))
+        .map_err(|e| e.to_string())?;
 
     // Same restart flow as set_approval_mode: the env only applies at spawn.
-    Ok(restart_sidecar_if_running(env)?
-        .unwrap_or_else(|| path.to_string_lossy().to_string()))
+    Ok(restart_sidecar_if_running(env)?.unwrap_or_else(|| path.to_string_lossy().to_string()))
 }
 
 /// The persisted uv mirrors (empty string ⇒ use uv's default index/mirror).
@@ -3545,6 +3689,7 @@ pub fn configure_agent(
         &serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?,
     )?;
     tighten_private(&path);
+    crate::model_settings::push_current_to_local_if_enabled(env);
 
     // Restart so the running server reloads the new provider config.
     Ok(restart_sidecar_if_running(env)?.unwrap_or_else(|| path.to_string_lossy().to_string()))
@@ -3564,10 +3709,8 @@ pub fn configured_providers(env: &Env) -> Result<Vec<String>, String> {
     {
         names.extend(map.keys().cloned());
     }
-    let auth = std::fs::read_to_string(
-        xdg_data_home(env)?.join("opencode").join("auth.json"),
-    )
-    .unwrap_or_default();
+    let auth = std::fs::read_to_string(xdg_data_home(env)?.join("opencode").join("auth.json"))
+        .unwrap_or_default();
     if let Some(map) = serde_json::from_str::<serde_json::Value>(&auth)
         .ok()
         .as_ref()
@@ -3591,12 +3734,18 @@ mod export_tests {
             safe_file_stem("../../.ssh/authorized_keys", "x"),
             "..-..-.ssh-authorized_keys"
         );
-        assert_eq!(safe_file_stem("C:\\Windows\\System32", "x"), "C--Windows-System32");
+        assert_eq!(
+            safe_file_stem("C:\\Windows\\System32", "x"),
+            "C--Windows-System32"
+        );
     }
 
     #[test]
     fn keeps_ordinary_titles_readable_including_non_latin() {
-        assert_eq!(safe_file_stem("Spike sorting — pass 2", "x"), "Spike sorting — pass 2");
+        assert_eq!(
+            safe_file_stem("Spike sorting — pass 2", "x"),
+            "Spike sorting — pass 2"
+        );
         assert_eq!(safe_file_stem("脑机接口趋势分析", "x"), "脑机接口趋势分析");
     }
 

@@ -1,0 +1,9 @@
+[project]
+name = "scimesh-langgraph-runtime"
+version = "0.1.0"
+description = "Pinned LangGraph workflow scheduler runtime for SciMesh"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "langgraph>=1.0.0,<1.2.0",
+    "langgraph-checkpoint-sqlite>=2.0.0,<4.0.0",
+]

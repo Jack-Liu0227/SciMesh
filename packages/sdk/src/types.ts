@@ -406,6 +406,8 @@ export interface HistoryPart {
 }
 
 export interface OpenCodeClientOptions {
+  /** Host admission policy checked against the effective model before a turn. */
+  modelPolicy?: (model: string) => Promise<void>;
   /** Base URL of a running `opencode serve`, e.g. http://127.0.0.1:4096 */
   baseUrl?: string;
   /** Optional OPENCODE_SERVER_PASSWORD (basic auth). */
@@ -520,6 +522,8 @@ export interface ProviderModelInfo {
    *  provider directly (the app does, for OpenCode Zen). Undefined means
    *  nobody knows, which every consumer must read as available. */
   available?: boolean;
+  /** User selection policy, independent of provider retirement or access tests. */
+  userEnabled?: boolean;
   /** True when the catalog prices both input and output at zero (Zen's free
    *  tier, a local model). Undefined when the catalog gives no price, which
    *  every consumer must read as "not known to be free". */
@@ -531,6 +535,7 @@ export interface ProviderInfo {
   id: string;
   name: string;
   models: ProviderModelInfo[];
+  source?: "shared" | "overridden" | "custom" | "builtin";
 }
 
 /** Extra input an auth method needs before starting (e.g. Copilot deployment). */

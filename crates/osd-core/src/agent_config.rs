@@ -115,6 +115,26 @@ pub fn read(env: &Env) -> Result<Value, String> {
     Ok(config)
 }
 
+/// Replace a validated settings document, preserving OS-store references.
+/// Returns whether new secret references require a fresh sidecar environment.
+pub(crate) fn replace_settings(env: &Env, mut config: Value) -> Result<bool, String> {
+    if !config.is_object()
+        || config.get("schemaVersion").and_then(Value::as_u64) != Some(SCHEMA_VERSION)
+    {
+        return Err("unsupported agent configuration schemaVersion".into());
+    }
+    let path = initialize(env)?;
+    reject_link(&path)?;
+    let before = config.clone();
+    protect_secrets(env, &mut config)?;
+    write_atomic(
+        &path,
+        &serde_json::to_string_pretty(&config).map_err(|_| "could not encode model settings")?,
+    )?;
+    tighten_private(&path);
+    Ok(config != before)
+}
+
 /// Public connector options remain plain settings and must not censor tool output.
 pub fn public_connector_parameter(field: &str, name: &str) -> bool {
     if field == "headers" {
@@ -485,7 +505,7 @@ pub fn migrate_project(workspace: &Path) -> Result<(), String> {
     write_atomic(&marker, &json!({"schemaVersion": SCHEMA_VERSION, "source": ".opencode", "conflicts": conflicts, "settingsToReview": unsupported}).to_string())
 }
 
-fn reject_link(path: &Path) -> Result<(), String> {
+pub(crate) fn reject_link(path: &Path) -> Result<(), String> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),

@@ -14,6 +14,7 @@ mod kernel;
 mod large_file;
 mod modal;
 mod model_probe;
+mod model_settings;
 mod preview_server;
 mod project;
 mod provenance;
@@ -39,6 +40,7 @@ mod usage;
 mod macos;
 mod updates;
 mod uv;
+mod workflow;
 
 use jupyter::JupyterState;
 use kernel::KernelState;
@@ -46,7 +48,7 @@ use osd_core::provenance::ProvenanceState;
 use osd_core::runs::RunState;
 use osd_core::Env;
 use preview_server::PreviewState;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 /// The desktop's `Env`, managed once at startup. Every core call goes through
 /// it, and it is a cheap clone (one `Arc`).
@@ -56,6 +58,19 @@ pub struct EnvState(pub Env);
 /// managed it, which no command can be.
 pub(crate) fn env_of(app: &AppHandle) -> Env {
     app.state::<EnvState>().0.clone()
+}
+
+/// Run blocking work (including `reqwest::blocking` and subprocesses) on
+/// Tauri's blocking thread pool rather than a Tokio async worker thread, where
+/// dropping a `reqwest::blocking::Client` panics.
+pub(crate) async fn run_blocking<T, F>(task: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|e| format!("blocking task failed: {e}"))?
 }
 
 /// Build the `Env` from Tauri's own path resolution, so the desktop and `osd`
@@ -167,6 +182,13 @@ pub fn run() {
             if let Ok(ws) = runtime::workspace_dir(app.handle()) {
                 git_snapshot::watch_workspace(&ws);
             }
+            let model_sync_handle = app.handle().clone();
+            osd_core::model_settings::watch_local_opencode_config(
+                env_of(app.handle()),
+                move || {
+                    let _ = model_sync_handle.emit("model-settings-changed", ());
+                },
+            );
             // Bring the remote-access gateway back up if the user left it enabled.
             gateway::autostart(app.handle());
             // Make `osd` work in a terminal without the user arranging anything:
@@ -235,6 +257,9 @@ pub fn run() {
             runtime::list_specialists,
             runtime::save_specialist,
             runtime::delete_specialist,
+            runtime::get_agent_role_config,
+            runtime::save_agent_role_config,
+            runtime::reset_agent_role_config,
             runtime::import_opencode_login,
             runtime::runtime_failure,
             runtime::take_config_quarantine_notice,
@@ -243,6 +268,11 @@ pub fn run() {
             model_probe::model_catalog_status,
             model_probe::model_catalog_refresh,
             model_probe::model_catalog_apply,
+            model_settings::model_settings_list,
+            model_settings::model_settings_save,
+            model_settings::model_settings_discover,
+            model_settings::model_settings_test,
+            workflow::workflow_request,
             runtime::remove_config_entry,
             runtime::read_agent_config,
             runtime::patch_agent_config,

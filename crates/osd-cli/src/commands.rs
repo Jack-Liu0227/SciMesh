@@ -58,6 +58,11 @@ pub fn run(args: &Args) -> Result<(), String> {
         ("permission", "allow") => reply(args, "always"),
         ("permission", "once") => reply(args, "once"),
         ("permission", "deny") | ("permission", "reject") => reply(args, "reject"),
+        ("workflow", "engine") => workflow_engine(args),
+        ("workflow", "experts") => workflow_experts(args),
+        ("workflow", "ls") | ("workflow", "list") => workflow_list(args),
+        ("workflow", "start") => workflow_start(args),
+        ("workflow", "inspect") => workflow_inspect(args),
         (cmd, "") => Err(format!("unknown command {cmd:?} — try `osd help`")),
         (cmd, sub) => Err(format!("unknown command {cmd} {sub:?} — try `osd help`")),
     }
@@ -1000,6 +1005,152 @@ fn turn_failed(err: &Value) -> String {
     } else {
         format!("the turn failed: {message}")
     }
+}
+
+fn workflow_req(client: &Client, operation: &str, input: Value, args: &Args) -> Result<Value, String> {
+    let mut body = json!({ "operation": operation, "input": input });
+    if let Some(ws) = args.value("directory") {
+        body["workspace"] = json!(ws);
+    }
+    client.post("/v1/workflows/request", body)
+}
+
+fn workflow_engine(args: &Args) -> Result<(), String> {
+    let client = Client::connect(args)?;
+    let status = workflow_req(&client, "engineStatus", json!({}), args)?;
+    if args.has("json") {
+        return print_json(&status);
+    }
+    println!(
+        "default={}  ready={}  version={}",
+        status["defaultEngine"].as_str().unwrap_or(status["engine"].as_str().unwrap_or("?")),
+        status["ready"].as_bool().unwrap_or(false),
+        status["packageVersion"].as_str().unwrap_or("-"),
+    );
+    if let Some(engines) = status["engines"].as_object() {
+        for (name, info) in engines {
+            println!(
+                "  {name:<10} ready={}  state={}",
+                info["ready"].as_bool().unwrap_or(false),
+                info["installationState"].as_str().unwrap_or("?"),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn workflow_experts(args: &Args) -> Result<(), String> {
+    let client = Client::connect(args)?;
+    let result = workflow_req(&client, "experts", json!({}), args)?;
+    if args.has("json") {
+        return print_json(&result);
+    }
+    let rows = result["experts"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        println!("No workflow experts installed.");
+        return Ok(());
+    }
+    for row in rows {
+        println!(
+            "{}  {}",
+            row["id"].as_str().unwrap_or("?"),
+            row["description"].as_str().unwrap_or("")
+        );
+    }
+    Ok(())
+}
+
+fn workflow_list(args: &Args) -> Result<(), String> {
+    let client = Client::connect(args)?;
+    let result = workflow_req(&client, "list", json!({}), args)?;
+    if args.has("json") {
+        return print_json(&result);
+    }
+    let runs = result["runs"].as_array().cloned().unwrap_or_default();
+    if runs.is_empty() {
+        println!("No workflow runs.");
+        return Ok(());
+    }
+    for run in runs {
+        println!(
+            "{}  [{}]  {}  {}",
+            run["runId"].as_str().unwrap_or("?"),
+            run["engine"].as_str().unwrap_or("?"),
+            run["status"].as_str().unwrap_or("?"),
+            run["title"].as_str().unwrap_or("")
+        );
+    }
+    Ok(())
+}
+
+fn workflow_start(args: &Args) -> Result<(), String> {
+    let file = args
+        .value("file")
+        .ok_or("usage: osd workflow start --file <definition.json> [--wait]")?;
+    let raw = std::fs::read_to_string(&file).map_err(|e| format!("cannot read {file}: {e}"))?;
+    let definition: Value = serde_json::from_str(&raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    let request_id = format!("cli-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
+    let client = Client::connect(args)?;
+    let mut snapshot = workflow_req(
+        &client,
+        "startTemporary",
+        json!({ "definition": definition, "requestId": request_id }),
+        args,
+    )?;
+    if args.has("wait") {
+        let run_id = snapshot["runId"].as_str().unwrap_or("").to_string();
+        let deadline = Instant::now() + Duration::from_secs(600);
+        loop {
+            let status = snapshot["status"].as_str().unwrap_or("");
+            if matches!(status, "complete" | "failed" | "cancelled" | "recovery_required")
+                || Instant::now() >= deadline
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1200));
+            snapshot = workflow_req(&client, "inspect", json!({ "runId": run_id }), args)?;
+        }
+    }
+    if args.has("json") {
+        return print_json(&snapshot);
+    }
+    println!(
+        "{}  [{}]  {}",
+        snapshot["runId"].as_str().unwrap_or("?"),
+        snapshot["engine"].as_str().unwrap_or("?"),
+        snapshot["status"].as_str().unwrap_or("?"),
+    );
+    Ok(())
+}
+
+fn workflow_inspect(args: &Args) -> Result<(), String> {
+    let run_id = args
+        .positional
+        .first()
+        .cloned()
+        .ok_or("usage: osd workflow inspect <run_id>")?;
+    let client = Client::connect(args)?;
+    let snapshot = workflow_req(&client, "inspect", json!({ "runId": run_id }), args)?;
+    if args.has("json") {
+        return print_json(&snapshot);
+    }
+    println!(
+        "{}  [{}]  {}  {}",
+        snapshot["runId"].as_str().unwrap_or("?"),
+        snapshot["engine"].as_str().unwrap_or("?"),
+        snapshot["status"].as_str().unwrap_or("?"),
+        snapshot["title"].as_str().unwrap_or("")
+    );
+    if let Some(nodes) = snapshot["nodes"].as_array() {
+        for n in nodes {
+            println!(
+                "  {}  {}",
+                n["node"]["id"].as_str().unwrap_or("?"),
+                n["status"].as_str().unwrap_or("?"),
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

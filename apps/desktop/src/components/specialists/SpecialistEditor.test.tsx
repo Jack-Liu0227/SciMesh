@@ -229,4 +229,40 @@ describe("SpecialistEditor", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("disk full");
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it("supports two-level provider and model selection when multiple providers exist", async () => {
+    const user = userEvent.setup();
+    const multiProviders = [
+      ...providers,
+      {
+        id: "bohrium",
+        name: "波尔",
+        models: [{ id: "open-bohrium/qwen3.8-max", name: "Qwen3.8 Max" }],
+      },
+    ] as unknown as ProviderInfo[];
+    render(
+      <MemoryRouter>
+        <SpecialistEditor
+          initial={null}
+          takenIds={[]}
+          skills={skills}
+          connectors={connectors}
+          providers={multiProviders}
+          onSave={onSave}
+          onDelete={onDelete}
+          onClose={onClose}
+        />
+      </MemoryRouter>,
+    );
+    await user.type(screen.getByLabelText("Name"), "Chem");
+    await user.type(screen.getByLabelText("When to use"), "Runs chemistry models");
+    const providerSelect = screen.getByLabelText("Model provider");
+    await user.selectOptions(providerSelect, "bohrium");
+    expect(screen.getByLabelText("Model")).toHaveValue("bohrium/open-bohrium/qwen3.8-max");
+    await user.click(screen.getByRole("button", { name: "Create specialist" }));
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "chem", model: "bohrium/open-bohrium/qwen3.8-max" }),
+      true,
+    );
+  });
 });

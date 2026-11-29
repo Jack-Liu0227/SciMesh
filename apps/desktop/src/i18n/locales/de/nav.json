@@ -17,7 +17,8 @@
     "files": "Dateien",
     "runs": "Durchläufe",
     "skills": "Skills",
-    "projects": "Projekte"
+    "projects": "Projekte",
+    "workflows": "Workflows"
   },
   "projects": {
     "heading": "Projekte",

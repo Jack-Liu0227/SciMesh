@@ -59,16 +59,18 @@ pub fn sidecar_proxy_env(app: &AppHandle) -> Vec<(&'static str, String)> {
 /// Start the bundled OpenCode (idempotent). Returns its base URL. `async`:
 /// skill-pack deployment + process spawn at startup must not block the UI
 /// thread while the first window paints.
-#[tauri::command(async)]
-pub fn start_runtime(app: AppHandle) -> Result<String, String> {
-    osd_core::runtime::start_runtime(&env_of(&app))
+#[tauri::command]
+pub async fn start_runtime(app: AppHandle) -> Result<String, String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::runtime::start_runtime(&env)).await
 }
 
 /// Force a fresh sidecar when the current one is wedged (the reconnect loop's
 /// escape hatch). `async`: it probes the sidecar first, which can take seconds.
-#[tauri::command(async)]
-pub fn restart_runtime(app: AppHandle) -> Result<String, String> {
-    osd_core::runtime::restart_wedged_runtime(&env_of(&app))
+#[tauri::command]
+pub async fn restart_runtime(app: AppHandle) -> Result<String, String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::runtime::restart_wedged_runtime(&env)).await
 }
 
 #[tauri::command]
@@ -132,21 +134,26 @@ pub fn open_workspace_base(app: AppHandle) -> Result<(), String> {
 /// Switch the active workspace folder. The core persists the choice; the two
 /// things that follow the workspace and only exist on the desktop are re-pointed
 /// here.
-#[tauri::command(async)]
-pub fn set_workspace(app: AppHandle, path: String) -> Result<String, String> {
-    let native = osd_core::runtime::set_workspace(&env_of(&app), path)?;
-    let canon = PathBuf::from(&native);
-    // Follow the active folder with the snapshot watcher so out-of-app edits
-    // (external editor, detached process) in the new workspace are captured too.
-    osd_core::git_snapshot::watch_workspace(&canon);
-    // Jupyter-lab pins its root_dir at spawn time — re-root it (in the
-    // background) so agent-created notebooks land in the new folder.
-    crate::jupyter::reroot_jupyter(&app);
-    // Refresh this session's local copy of the remote-machine list from the
-    // canonical base file, so a machine configured in Settings is visible to
-    // every session's agent without reaching outside the workspace.
-    crate::compute::materialize_active(&app);
-    Ok(native)
+#[tauri::command]
+pub async fn set_workspace(app: AppHandle, path: String) -> Result<String, String> {
+    let env = env_of(&app);
+    let app_bg = app.clone();
+    crate::run_blocking(move || {
+        let native = osd_core::runtime::set_workspace(&env, path)?;
+        let canon = PathBuf::from(&native);
+        // Follow the active folder with the snapshot watcher so out-of-app edits
+        // (external editor, detached process) in the new workspace are captured too.
+        osd_core::git_snapshot::watch_workspace(&canon);
+        // Jupyter-lab pins its root_dir at spawn time — re-root it (in the
+        // background) so agent-created notebooks land in the new folder.
+        crate::jupyter::reroot_jupyter(&app_bg);
+        // Refresh this session's local copy of the remote-machine list from the
+        // canonical base file, so a machine configured in Settings is visible to
+        // every session's agent without reaching outside the workspace.
+        crate::compute::materialize_active(&app_bg);
+        Ok(native)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -154,13 +161,18 @@ pub fn mark_session(app: AppHandle, session_id: String) -> Result<(), String> {
     osd_core::runtime::mark_session(&env_of(&app), session_id)
 }
 
-#[tauri::command(async)]
-pub fn new_dated_workspace(app: AppHandle, name: String) -> Result<String, String> {
-    let canon = osd_core::runtime::new_dated_workspace(&env_of(&app), name)?;
-    osd_core::git_snapshot::watch_workspace(std::path::Path::new(&canon));
-    crate::jupyter::reroot_jupyter(&app);
-    crate::compute::materialize_active(&app);
-    Ok(canon)
+#[tauri::command]
+pub async fn new_dated_workspace(app: AppHandle, name: String) -> Result<String, String> {
+    let env = env_of(&app);
+    let app_bg = app.clone();
+    crate::run_blocking(move || {
+        let canon = osd_core::runtime::new_dated_workspace(&env, name)?;
+        osd_core::git_snapshot::watch_workspace(std::path::Path::new(&canon));
+        crate::jupyter::reroot_jupyter(&app_bg);
+        crate::compute::materialize_active(&app_bg);
+        Ok(canon)
+    })
+    .await
 }
 
 /// Native "choose a folder" dialog; returns the absolute path, or None on cancel.
@@ -176,68 +188,113 @@ pub async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
 
 // ---- skills -----------------------------------------------------------------
 
-#[tauri::command(async)]
-pub fn install_skill_markdown(app: AppHandle, text: String) -> Result<String, String> {
-    osd_core::runtime::install_skill_markdown(&env_of(&app), text)
+#[tauri::command]
+pub async fn install_skill_markdown(app: AppHandle, text: String) -> Result<String, String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::runtime::install_skill_markdown(&env, text)).await
 }
 
 // ---- specialists (#144) -------------------------------------------------------
 
-#[tauri::command(async)]
-pub fn list_specialists(app: AppHandle) -> Result<Vec<osd_core::specialists::Specialist>, String> {
-    osd_core::specialists::list(&env_of(&app))
+#[tauri::command]
+pub async fn list_specialists(
+    app: AppHandle,
+) -> Result<Vec<osd_core::specialists::Specialist>, String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::specialists::list(&env)).await
 }
 
-#[tauri::command(async)]
-pub fn save_specialist(
+#[tauri::command]
+pub async fn save_specialist(
     app: AppHandle,
     specialist: osd_core::specialists::Specialist,
     create: bool,
 ) -> Result<(), String> {
-    osd_core::specialists::save(&env_of(&app), specialist, create)
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::specialists::save(&env, specialist, create)).await
 }
 
-#[tauri::command(async)]
-pub fn delete_specialist(app: AppHandle, id: String) -> Result<(), String> {
-    osd_core::specialists::delete(&env_of(&app), &id)
+#[tauri::command]
+pub async fn delete_specialist(app: AppHandle, id: String) -> Result<(), String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::specialists::delete(&env, &id)).await
 }
 
-#[tauri::command(async)]
-pub fn workspace_skill_names(app: AppHandle) -> Result<Vec<String>, String> {
-    osd_core::runtime::workspace_skill_names(&env_of(&app))
+#[tauri::command]
+pub async fn get_agent_role_config(
+    app: AppHandle,
+    id: String,
+) -> Result<osd_core::specialists::AgentRoleConfig, String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::specialists::get_role_config(&env, &id)).await
 }
 
-#[tauri::command(async)]
-pub fn adopt_workspace_skills(app: AppHandle, known: Vec<String>) -> Result<Vec<String>, String> {
-    osd_core::runtime::adopt_workspace_skills(&env_of(&app), known)
+#[tauri::command]
+pub async fn save_agent_role_config(
+    app: AppHandle,
+    config: osd_core::specialists::AgentRoleConfig,
+) -> Result<(), String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::specialists::save_role_config(&env, config)).await
+}
+
+#[tauri::command]
+pub async fn reset_agent_role_config(app: AppHandle, id: String) -> Result<(), String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::specialists::reset_role_config(&env, &id)).await
+}
+
+#[tauri::command]
+pub async fn workspace_skill_names(app: AppHandle) -> Result<Vec<String>, String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::runtime::workspace_skill_names(&env)).await
+}
+
+#[tauri::command]
+pub async fn adopt_workspace_skills(
+    app: AppHandle,
+    known: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::runtime::adopt_workspace_skills(&env, known)).await
 }
 
 // ---- providers + config -----------------------------------------------------
 
-#[tauri::command(async)]
-pub fn import_opencode_login(app: AppHandle) -> Result<bool, String> {
-    osd_core::runtime::import_opencode_login(&env_of(&app))
+#[tauri::command]
+pub async fn import_opencode_login(
+    app: AppHandle,
+) -> Result<osd_core::opencode_import::ImportReport, String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::runtime::import_opencode_login(&env)).await
 }
 
-#[tauri::command(async)]
-pub fn remove_config_entry(app: AppHandle, section: String, key: String) -> Result<(), String> {
-    osd_core::runtime::remove_config_entry(&env_of(&app), section, key)
+#[tauri::command]
+pub async fn remove_config_entry(
+    app: AppHandle,
+    section: String,
+    key: String,
+) -> Result<(), String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::runtime::remove_config_entry(&env, section, key)).await
 }
 
 /// The OpenCode config, for the SDK's config store (OpenCode 2 has no API
 /// that writes config; it watches the file).
-#[tauri::command(async)]
-pub fn read_agent_config(app: AppHandle) -> Result<serde_json::Value, String> {
-    osd_core::runtime::read_agent_config(&env_of(&app))
+#[tauri::command]
+pub async fn read_agent_config(app: AppHandle) -> Result<serde_json::Value, String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::runtime::read_agent_config(&env)).await
 }
 
-#[tauri::command(async)]
-pub fn patch_agent_config(app: AppHandle, patch: serde_json::Value) -> Result<(), String> {
-    osd_core::runtime::patch_agent_config(&env_of(&app), patch)
+#[tauri::command]
+pub async fn patch_agent_config(app: AppHandle, patch: serde_json::Value) -> Result<(), String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::runtime::patch_agent_config(&env, patch)).await
 }
 
-#[tauri::command(async)]
-pub fn configure_agent(
+#[tauri::command]
+pub async fn configure_agent(
     app: AppHandle,
     provider: String,
     api_key: String,
@@ -247,7 +304,11 @@ pub fn configure_agent(
     // Known catalog providers only (the setup flow's key entry); custom
     // endpoints go through the runtime's config API from the UI, which writes
     // npm/models itself.
-    osd_core::runtime::configure_agent(&env_of(&app), provider, api_key, model, base_url, None, &[])
+    let env = env_of(&app);
+    crate::run_blocking(move || {
+        osd_core::runtime::configure_agent(&env, provider, api_key, model, base_url, None, &[])
+    })
+    .await
 }
 
 #[tauri::command]
@@ -255,9 +316,10 @@ pub fn get_approval_mode(app: AppHandle) -> Result<String, String> {
     osd_core::runtime::get_approval_mode(&env_of(&app))
 }
 
-#[tauri::command(async)]
-pub fn set_approval_mode(app: AppHandle, mode: String) -> Result<String, String> {
-    osd_core::runtime::set_approval_mode(&env_of(&app), mode)
+#[tauri::command]
+pub async fn set_approval_mode(app: AppHandle, mode: String) -> Result<String, String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::runtime::set_approval_mode(&env, mode)).await
 }
 
 // ---- memory -----------------------------------------------------------------
@@ -296,9 +358,10 @@ pub fn get_memory_enabled(app: AppHandle) -> Result<bool, String> {
     osd_core::runtime::get_memory_enabled(&env_of(&app))
 }
 
-#[tauri::command(async)]
-pub fn set_memory_enabled(app: AppHandle, enabled: bool) -> Result<(), String> {
-    osd_core::runtime::set_memory_enabled(&env_of(&app), enabled)
+#[tauri::command]
+pub async fn set_memory_enabled(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::runtime::set_memory_enabled(&env, enabled)).await
 }
 
 // ---- per-agent models + network --------------------------------------------
@@ -308,9 +371,10 @@ pub fn get_agent_models(app: AppHandle) -> Result<serde_json::Value, String> {
     osd_core::runtime::get_agent_models(&env_of(&app))
 }
 
-#[tauri::command(async)]
-pub fn set_agent_model(app: AppHandle, agent: String, model: String) -> Result<(), String> {
-    osd_core::runtime::set_agent_model(&env_of(&app), agent, model)
+#[tauri::command]
+pub async fn set_agent_model(app: AppHandle, agent: String, model: String) -> Result<(), String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::runtime::set_agent_model(&env, agent, model)).await
 }
 
 #[tauri::command]
@@ -318,26 +382,34 @@ pub fn get_agent_variants(app: AppHandle) -> Result<serde_json::Value, String> {
     osd_core::runtime::get_agent_variants(&env_of(&app))
 }
 
-#[tauri::command(async)]
-pub fn set_agent_variant(app: AppHandle, agent: String, variant: String) -> Result<(), String> {
-    osd_core::runtime::set_agent_variant(&env_of(&app), agent, variant)
+#[tauri::command]
+pub async fn set_agent_variant(
+    app: AppHandle,
+    agent: String,
+    variant: String,
+) -> Result<(), String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::runtime::set_agent_variant(&env, agent, variant)).await
 }
 
 // Async (off the main thread): on Windows, reading the system proxy can mean
 // fetching and evaluating a PAC script.
-#[tauri::command(async)]
-pub fn get_proxy_setting(app: AppHandle) -> Result<serde_json::Value, String> {
-    osd_core::runtime::get_proxy_setting(&env_of(&app))
+#[tauri::command]
+pub async fn get_proxy_setting(app: AppHandle) -> Result<serde_json::Value, String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::runtime::get_proxy_setting(&env)).await
 }
 
-#[tauri::command(async)]
-pub fn set_proxy_setting(
+#[tauri::command]
+pub async fn set_proxy_setting(
     app: AppHandle,
     mode: String,
     url: String,
     bypass: Vec<String>,
 ) -> Result<String, String> {
-    osd_core::runtime::set_proxy_setting(&env_of(&app), mode, url, bypass)
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::runtime::set_proxy_setting(&env, mode, url, bypass))
+        .await
 }
 
 #[tauri::command]
@@ -345,9 +417,14 @@ pub fn get_mirror_setting(app: AppHandle) -> Result<serde_json::Value, String> {
     osd_core::runtime::get_mirror_setting(&env_of(&app))
 }
 
-#[tauri::command(async)]
-pub fn set_mirror_setting(app: AppHandle, pypi: String, python: String) -> Result<(), String> {
-    osd_core::runtime::set_mirror_setting(&env_of(&app), pypi, python)
+#[tauri::command]
+pub async fn set_mirror_setting(
+    app: AppHandle,
+    pypi: String,
+    python: String,
+) -> Result<(), String> {
+    let env = env_of(&app);
+    crate::run_blocking(move || osd_core::runtime::set_mirror_setting(&env, pypi, python)).await
 }
 
 #[cfg(test)]

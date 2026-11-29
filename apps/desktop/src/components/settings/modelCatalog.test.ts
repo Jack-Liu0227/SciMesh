@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ProviderInfo } from "@ai4s/sdk";
 import {
-  fallbackDefaultModel,
   filterModelOptions,
   flattenModelOptions,
   selectableModelOptions,
@@ -65,75 +64,17 @@ describe("model catalog", () => {
   });
 });
 
-describe("fallbackDefaultModel", () => {
-  it("leaves an available default alone", () => {
-    expect(fallbackDefaultModel(providers, "openai/o3")).toBeNull();
-  });
+describe("user model policy", () => {
+  const configured = flattenModelOptions([{ id: "lab", name: "Lab", models: [
+    { id: "disabled", name: "Disabled", userEnabled: false },
+    { id: "enabled", name: "Enabled", userEnabled: true },
+  ] }]);
 
-  it("re-points a renamed model at the same provider's first model", () => {
-    expect(fallbackDefaultModel(providers, "openai/gpt-4-old")).toBe("openai/gpt-5.2");
-  });
-
-  it("falls back to the first provider when the default's provider is gone", () => {
-    expect(fallbackDefaultModel(providers, "mydog/gpt-5.6-sol")).toBe("openai/gpt-5.2");
-  });
-
-  it("has nothing to offer when no models exist", () => {
-    expect(fallbackDefaultModel([], "openai/o3")).toBeNull();
-    expect(fallbackDefaultModel([{ id: "empty", name: "Empty", models: [] }], "empty/x")).toBeNull();
-  });
-
-  it("leaves a retired default alone when it is not known to be free", () => {
-    expect(fallbackDefaultModel(retiredProviders, "zen/dead")).toBeNull();
-  });
-
-  it("re-points a retired free default at a free model of the same provider", () => {
-    // Zen stopped serving a free model before the catalog marked it deprecated:
-    // every turn failed, though a free model of the same provider was there.
-    const zen: ProviderInfo[] = [
-      {
-        id: "zen",
-        name: "Zen",
-        models: [
-          { id: "longcat-free", name: "LongCat", available: false, free: true },
-          { id: "paid", name: "Paid", available: true, free: false },
-          { id: "other-retired-free", name: "Gone", available: false, free: true },
-          { id: "deepseek-free", name: "DeepSeek", available: true, free: true },
-        ],
-      },
-      { id: "local", name: "Local", models: [{ id: "llama", name: "Llama", free: true }] },
-    ];
-    expect(fallbackDefaultModel(zen, "zen/longcat-free")).toBe("zen/deepseek-free");
-  });
-
-  it("never moves a retired default onto a paid model or another provider", () => {
-    const onlyPaid: ProviderInfo[] = [
-      {
-        id: "zen",
-        name: "Zen",
-        models: [
-          { id: "longcat-free", name: "LongCat", available: false, free: true },
-          { id: "paid", name: "Paid", available: true, free: false },
-        ],
-      },
-      { id: "local", name: "Local", models: [{ id: "llama", name: "Llama", free: true }] },
-    ];
-    expect(fallbackDefaultModel(onlyPaid, "zen/longcat-free")).toBeNull();
-    const retiredPaid: ProviderInfo[] = [
-      {
-        id: "zen",
-        name: "Zen",
-        models: [
-          { id: "old-paid", name: "Old", available: false, free: false },
-          { id: "free", name: "Free", available: true, free: true },
-        ],
-      },
-    ];
-    expect(fallbackDefaultModel(retiredPaid, "zen/old-paid")).toBeNull();
-  });
-
-  it("never re-points a dangling default at a retired model", () => {
-    expect(fallbackDefaultModel(retiredProviders, "zen/renamed-away")).toBe("zen/live");
+  it("keeps disabled models resolvable while removing them from all selectable lists", () => {
+    expect(configured.find((model) => model.key === "lab/disabled")).toMatchObject({ available: true, userEnabled: false });
+    expect(selectableModelOptions(configured).map((model) => model.key)).toEqual(["lab/enabled"]);
+    const filters: ModelFilter[] = [{ kind: "all" }, { kind: "favorites" }, { kind: "recent" }, { kind: "provider", providerID: "lab" }];
+    for (const filter of filters) expect(filterModelOptions(configured, filter, "", ["lab/disabled"], ["lab/disabled"]).map((model) => model.key)).not.toContain("lab/disabled");
   });
 });
 

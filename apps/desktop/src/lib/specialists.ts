@@ -22,6 +22,36 @@ export interface Specialist {
   blockedConnectors: string[];
   /** `provider/model` it runs on; "" follows the default model. */
   model: string;
+  /** Reasoning-effort variant (`low`, `high`, ...), or undefined/"" for default. */
+  variant?: string;
+}
+
+/** Configuration of any OpenCode role (managed specialist, bundled expert,
+ *  builtin primary/subagent, or system utility role). */
+export interface AgentRoleConfig {
+  id: string;
+  source: "managed" | "bundled" | "builtin" | "utility" | "workspace" | "custom" | "runtime";
+  mode: string;
+  description: string;
+  defaultDescription: string;
+  instructions: string;
+  defaultInstructions: string;
+  color: string | null;
+  icon: string | null;
+  model: string;
+  variant: string;
+  skills: string[] | null;
+  blockedConnectors: string[];
+  hasOverrides: boolean;
+}
+
+/** System utility roles the runtime runs on its own behalf. */
+export const UTILITY_ROLES = ["title", "summary", "compaction"] as const;
+
+/** Title-case a reasoning-effort variant token (`xhigh` -> `X-High`). */
+export function labelVariant(name: string): string {
+  if (name === "xhigh") return "X-High";
+  return name.charAt(0).toLocaleUpperCase() + name.slice(1);
 }
 
 export const MAX_ID = 48;

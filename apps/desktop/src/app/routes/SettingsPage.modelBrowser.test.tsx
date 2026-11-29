@@ -157,75 +157,17 @@ describe("Settings model browser integration", () => {
     expect(screen.queryByText("The model catalog is currently unavailable.")).not.toBeInTheDocument();
   });
 
-  it("saves the Amazon Bedrock region before its API key", async () => {
-    const client = catalogClient(vi.fn().mockResolvedValue([]), [
-      {
-        id: "amazon-bedrock",
-        name: "Amazon Bedrock",
-        env: ["AWS_BEARER_TOKEN_BEDROCK"],
-      },
-    ]);
-    vi.mocked(client.getProviderRegion).mockResolvedValue("eu-west-1");
-    vi.spyOn(runtime, "getClient").mockReturnValue(client);
-    await renderSettings();
-
-    await userEvent.type(
-      screen.getByPlaceholderText(/Connect a provider/),
-      "amazon-bedrock",
-    );
-
-    const region = await screen.findByRole("textbox", { name: "Amazon Bedrock region" });
-    await waitFor(() => expect(region).toHaveValue("eu-west-1"));
-    await userEvent.clear(region);
-    await userEvent.type(region, "invalid");
-    await userEvent.type(
-      screen.getByPlaceholderText(/Amazon Bedrock API key/),
-      "bedrock-key",
-    );
-    const save = screen.getByRole("button", { name: "Save" });
-    expect(save).toBeDisabled();
-
-    await userEvent.clear(region);
-    await userEvent.type(region, "eu-central-1");
-    expect(save).toBeEnabled();
-    await userEvent.click(save);
-
-    await waitFor(() => {
-      expect(client.setProviderRegion).toHaveBeenCalledWith("amazon-bedrock", "eu-central-1");
-      expect(client.setProviderApiKey).toHaveBeenCalledWith("amazon-bedrock", "bedrock-key");
-    });
-    expect(
-      vi.mocked(client.setProviderRegion).mock.invocationCallOrder[0],
-    ).toBeLessThan(vi.mocked(client.setProviderApiKey).mock.invocationCallOrder[0]);
-  });
-
-  it("accepts a non-Latin custom provider display name", async () => {
-    const client = catalogClient();
+  it("does not load or present the service directory as configured providers", async () => {
+    const client = catalogClient(vi.fn().mockResolvedValue(providers), Array.from({ length: 334 }, (_, index) => ({ id: `service-${index}`, name: `Service ${index}`, env: [] })));
     vi.spyOn(runtime, "getClient").mockReturnValue(client);
     await renderSettings();
     await openModelBrowser();
-    await screen.findByRole("button", { name: /^o3/ });
-
-    await userEvent.click(screen.getByRole("button", { name: /Custom endpoint/ }));
-    const displayName = "\u97f3\u4e91";
-    await userEvent.type(screen.getByLabelText("Name"), displayName);
-    await userEvent.type(screen.getByLabelText("Base URL"), "https://example.test/v1");
-    await userEvent.type(screen.getByLabelText("Models"), "gpt-5.6-luna");
-    await userEvent.click(screen.getByRole("button", { name: "Add endpoint" }));
-
-    // The config key stays ASCII (customProviderId covers how it is derived);
-    // what matters here is that the form accepts the name and passes it through
-    // as the display name instead of reporting a missing field.
-    await waitFor(() =>
-      expect(client.addCustomProvider).toHaveBeenCalledWith(
-        expect.stringMatching(/^custom-[0-9a-f]{8}$/),
-        expect.objectContaining({
-          name: displayName,
-          baseURL: "https://example.test/v1",
-          models: ["gpt-5.6-luna"],
-        }),
-      ),
-    );
+    expect(await screen.findByRole("button", { name: /^o3/ })).toBeInTheDocument();
+    expect(client.listProviderCatalog).not.toHaveBeenCalled();
+    expect(client.listAuthMethods).not.toHaveBeenCalled();
+    expect(screen.queryByPlaceholderText(/Connect a provider/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Custom endpoint/ })).not.toBeInTheDocument();
+    expect(screen.queryByText(/334/)).not.toBeInTheDocument();
   });
 
   it("drops the cached catalog when the server URL changes (no stale models from the old runtime)", async () => {
@@ -237,21 +179,6 @@ describe("Settings model browser integration", () => {
     act(() => useRuntimeStore.getState().setServerUrl("http://127.0.0.1:9999"));
 
     expect(screen.queryByRole("button", { name: /^o3/ })).not.toBeInTheDocument();
-  });
-
-  it("the Providers card shows a prompt after a disconnect, with nothing to un-collapse", async () => {
-    vi.spyOn(runtime, "getClient").mockReturnValue(catalogClient());
-    await renderSettings();
-    await openModelBrowser();
-    await screen.findByRole("button", { name: /^o3/ });
-
-    act(() => useRuntimeStore.setState({ status: "offline", switching: false }));
-
-    // An older wiring disabled the toggle and rendered an empty body — a
-    // stuck-open blank panel the user could not close until reconnect. There is
-    // no toggle now, so the card simply says what is wrong.
-    expect(screen.getByText("Connect the runtime to manage providers.")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Manage|Collapse/ })).not.toBeInTheDocument();
   });
 
   it("shows a localized unavailable state when the initial provider refresh fails", async () => {

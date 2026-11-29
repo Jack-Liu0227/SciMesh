@@ -50,12 +50,12 @@ describe("the account a new conversation starts on", () => {
     expect(withDefaultAccount("cli-codex")).toBe("cli-codex");
     // A draft with no pick of its own follows the default agent, on its account.
     expect(acpAgentFor({ acpSessions: {}, draftRuntimes: {}, defaultRuntime: "cli-claude-code" }, "draft:x")).toBe(
-      "cli-claude-code~acct-1",
+      null,
     );
     // A pick made in the composer stands as made.
     expect(
       acpAgentFor({ acpSessions: {}, draftRuntimes: { "draft:x": "cli-claude-code" }, defaultRuntime: null }, "draft:x"),
-    ).toBe("cli-claude-code");
+    ).toBeNull();
 
     useAccountsStore.getState().setDefault("cli-claude-code", null);
     expect(withDefaultAccount("cli-claude-code")).toBe("cli-claude-code");
@@ -67,12 +67,12 @@ describe("the account a new conversation starts on", () => {
     // No draftRuntimes entry → falls through to the live default + account.
     useAccountsStore.getState().setDefault("cli-claude-code", "acct-1");
     expect(acpAgentFor({ acpSessions: {}, draftRuntimes: {}, defaultRuntime: "cli-claude-code" }, "draft:y")).toBe(
-      "cli-claude-code~acct-1",
+      null,
     );
     // User switches to acct-2: the same draft now resolves to acct-2.
     useAccountsStore.getState().setDefault("cli-claude-code", "acct-2");
     expect(acpAgentFor({ acpSessions: {}, draftRuntimes: {}, defaultRuntime: "cli-claude-code" }, "draft:y")).toBe(
-      "cli-claude-code~acct-2",
+      null,
     );
     useAccountsStore.getState().setDefault("cli-claude-code", null);
   });

@@ -26,7 +26,7 @@ import {
 import { agentForTurn, useRuntimeStore, type AcpOptionsProbe } from "@/lib/runtime";
 import { useIsMobile } from "@/lib/useIsMobile";
 import { useAgentChoices } from "@/lib/agentChoices";
-import { accountKindOf, accountLabel, splitAgentId, useAccountsStore, withAccount } from "@/lib/agentAccounts";
+import { accountKindOf, accountLabel, splitAgentId, useAccountsStore } from "@/lib/agentAccounts";
 import { cn } from "@/lib/cn";
 import {
   flattenModelOptions,
@@ -266,7 +266,7 @@ export interface AgentControl {
 export function ModelPicker({
   sessionId,
   compact,
-  agent,
+  agent: suppliedAgent,
 }: {
   sessionId?: string;
   /** Narrow composer: show the chip as an icon only. The button keeps its
@@ -274,9 +274,10 @@ export function ModelPicker({
   compact?: boolean;
   agent?: AgentControl;
 } = {}) {
-  const { t } = useTranslation(["session", "common"]);
+  const { t } = useTranslation(["session", "common", "settings"]);
   const navigate = useNavigate();
   const isMobile = useIsMobile();
+  const agent = suppliedAgent?.locked ? suppliedAgent : undefined;
 
   const providers = useRuntimeStore((s) => s.providers);
   const defaultModel = useRuntimeStore((s) => s.defaultModel);
@@ -361,6 +362,7 @@ export function ModelPicker({
   // Still configured, but the provider stopped serving it — the list below no
   // longer offers it, so say why rather than let the next turn fail.
   const currentRetired = current?.available === false;
+  const currentPolicyDisabled = current?.userEnabled === false;
   const contextUnknown = !!model && (contextByKey.get(model) ?? 0) === 0;
   const currentVariants = (model && variantsByKey.get(model)) || [];
   // The effort actually in force: the user's pick, but only when the current
@@ -484,7 +486,7 @@ export function ModelPicker({
   }, [open, accountKind, accounts, loadAccounts]);
   const chosenAccount = split?.account ? accounts?.accounts.find((a) => a.id === split.account) : undefined;
   const accountName = split?.account ? accountLabel(chosenAccount, split.account) : null;
-  const { choices, pick } = useAgentChoices(baseAgent);
+  const { choices } = useAgentChoices(baseAgent);
   const baseName = choices.find((c) => c.id === baseAgent)?.name ?? "";
   const agentName = accountName ? `${baseName} (${accountName.split("@")[0]})` : baseName;
   const acpOptions = (agent?.options ?? []).filter(
@@ -814,6 +816,7 @@ export function ModelPicker({
           </span>
         </div>
       )}
+      {currentPolicyDisabled && <button className="shrink-0 border-t border-faint px-3 py-2 text-left text-xs text-warn hover:bg-hover" onClick={() => { setOpen(false); navigate("/settings/agents"); }}>{t("settings:modelConfig.disabledOption", { model: current?.modelName ?? model })}</button>}
 
       {/* A model whose context window OpenCode does not know never gets
           auto-compacted, which is silent until a long session stalls. Say it
@@ -897,53 +900,11 @@ export function ModelPicker({
     </div>
   );
 
-  // The agent leads: which one answers decides which models exist at all. A
-  // new conversation picks it here; an existing one names it and says how to
-  // use another, since its history lives with the agent that wrote it.
-  const agentRow = agent && (
-    <div className="flex shrink-0 items-end gap-4 border-b border-faint px-3 pt-2.5">
-      {agent.locked ? (
-        <>
-          <span className="pb-2 text-xs font-medium text-text">{agentName}</span>
-          <span className="min-w-0 flex-1 truncate pb-2 text-right text-[11px] text-muted">
-            {t("composer.agent.locked")}
-          </span>
-        </>
-      ) : (
-        <div role="tablist" aria-label={t("composer.agent.aria")} className="no-scrollbar flex min-w-0 flex-1 gap-4 overflow-x-auto">
-          {choices.map((c) => {
-            const selected = c.id === baseAgent;
-            return (
-              <button
-                key={c.id ?? "opencode"}
-                role="tab"
-                aria-selected={selected}
-                className={cn(
-                  "shrink-0 border-b-[1.5px] pb-2 text-xs transition-colors",
-                  selected
-                    ? "border-accent font-medium text-text"
-                    : "border-transparent text-muted hover:text-text",
-                )}
-                onClick={() => {
-                  if (!selected) agent.onChange(pick(c.id));
-                }}
-              >
-                {c.name}
-              </button>
-            );
-          })}
-          <button
-            className="shrink-0 border-b-[1.5px] border-transparent pb-2 text-xs text-muted transition-colors hover:text-text"
-            onClick={() => {
-              setOpen(false);
-              navigate("/settings/agents");
-            }}
-          >
-            {t("composer.agent.more")}
-          </button>
-        </div>
-      )}
-      {isMobile && <div className="pb-1.5">{closeButton}</div>}
+  // Existing conversations retain the identity of the runtime that owns them.
+  const agentRow = acp && (
+    <div className="flex shrink-0 items-center gap-4 border-b border-faint px-3 py-2.5">
+      <span className="min-w-0 flex-1 truncate text-xs font-medium text-text">{agentName}</span>
+      {isMobile && closeButton}
     </div>
   );
 
@@ -1006,60 +967,12 @@ export function ModelPicker({
           ))
         )}
       </div>
-      <button
-        className="shrink-0 border-t border-faint px-3 py-2 text-left text-xs text-accent hover:underline"
-        onClick={() => {
-          setOpen(false);
-          navigate("/settings/agents");
-        }}
-      >
-        {t("composer.agent.manage")}
-      </button>
-    </div>
-  );
-
-  // Which account a new conversation runs as. Shown only when there is a
-  // choice: one login is the common case and needs no row.
-  const accountRow = agent && !agent.locked && accountKind && baseAgent && (accounts?.accounts.length ?? 0) > 0 && (
-    <div className="flex shrink-0 items-center gap-3 border-b border-faint px-3 py-2">
-      <span className="shrink-0 text-[11px] text-muted">{t("composer.agent.accountAria")}</span>
-      <div
-        role="radiogroup"
-        aria-label={t("composer.agent.accountAria")}
-        className="no-scrollbar flex min-w-0 flex-1 gap-1 overflow-x-auto"
-      >
-        {[null, ...(accounts?.accounts ?? []).map((a) => a.id)].map((id) => {
-          const selected = (split?.account ?? null) === id;
-          const label =
-            id === null
-              ? accountLabel(accounts?.default, t("composer.agent.defaultAccount"))
-              : accountLabel(accounts?.accounts.find((a) => a.id === id), id);
-          return (
-            <button
-              key={id ?? "default"}
-              role="radio"
-              aria-checked={selected}
-              title={label}
-              className={cn(
-                "max-w-[11rem] shrink-0 truncate rounded-input px-2 py-1 text-xs transition-colors",
-                selected ? "bg-surface-2 font-medium text-text" : "text-muted hover:text-text",
-              )}
-              onClick={() => {
-                if (!selected) agent.onChange(withAccount(baseAgent, id));
-              }}
-            >
-              {label}
-            </button>
-          );
-        })}
-      </div>
     </div>
   );
 
   const body = (
     <div className="flex min-h-0 flex-1 flex-col">
       {agentRow}
-      {accountRow}
       {acp ? acpBody : opencodeBody}
     </div>
   );
@@ -1078,6 +991,8 @@ export function ModelPicker({
         title={
           acp
             ? `${agentLabel} · ${t("composer.agent.title")}`
+            : currentPolicyDisabled
+              ? t("settings:modelConfig.disabledOption", { model: current?.modelName ?? model })
             : currentRetired
               ? t("composer.model.retiredTitle")
               : t("composer.model.title")
@@ -1094,7 +1009,7 @@ export function ModelPicker({
           <Loader2 size={12} className="shrink-0 animate-spin" />
         ) : acp ? (
           <Bot size={12} className="shrink-0" />
-        ) : currentRetired ? (
+        ) : currentRetired || currentPolicyDisabled ? (
           <TriangleAlert size={12} className="shrink-0 text-warn" aria-hidden />
         ) : (
           <Cpu size={12} className="shrink-0" />

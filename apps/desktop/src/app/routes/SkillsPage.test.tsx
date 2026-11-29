@@ -1,6 +1,6 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Specialist } from "@/lib/specialists";
 import { useRuntimeStore } from "@/lib/runtime";
@@ -13,6 +13,8 @@ vi.mock("@/lib/tauri", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/tauri")>(),
   get isTauri() { return mode.desktop; },
   listSpecialists: vi.fn(async (): Promise<Specialist[]> => []),
+  getAgentModels: vi.fn(async () => ({})),
+  getAgentVariants: vi.fn(async () => ({})),
 }));
 vi.mock("@/lib/webMode", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/webMode")>(),
@@ -45,8 +47,21 @@ afterEach(async () => {
   await i18n.changeLanguage("en");
 });
 
+function RouteEcho() {
+  const loc = useLocation();
+  return <div data-testid="route-path">{loc.pathname}</div>;
+}
+
 function open() {
-  return render(<MemoryRouter><SkillsPage /></MemoryRouter>);
+  return render(
+    <MemoryRouter initialEntries={["/skills"]}>
+      <Routes>
+        <Route path="/skills" element={<SkillsPage />} />
+        <Route path="/skills/specialists/new" element={<RouteEcho />} />
+        <Route path="/skills/specialists/:specialistId" element={<RouteEcho />} />
+      </Routes>
+    </MemoryRouter>,
+  );
 }
 
 describe("skill source filters", () => {
@@ -170,7 +185,7 @@ describe("the specialist catalog", () => {
     expect(heading.closest("section")).toContainElement(screen.getByText("project-auditor"));
     expect(heading.closest("section")).toContainElement(screen.getByText("materials-data"));
     await user.click(screen.getByRole("button", { name: /stats-reviewer/ }));
-    expect(screen.getByRole("dialog", { name: "Edit stats-reviewer" })).toBeInTheDocument();
+    expect(screen.getByTestId("route-path")).toHaveTextContent("/skills/specialists/stats-reviewer");
   });
 
   it("shows the same runtime specialists in gateway mode without desktop editing controls", () => {
@@ -183,7 +198,7 @@ describe("the specialist catalog", () => {
     expect(screen.queryByRole("button", { name: "New specialist" })).not.toBeInTheDocument();
   });
 
-  it("keeps search results in the specialist section and opens the runtime role description", async () => {
+  it("keeps search results in the specialist section and navigates to the role configuration page", async () => {
     const user = userEvent.setup();
     open();
     await user.type(screen.getByRole("textbox", { name: "Search skills and agents" }), "literature");
@@ -191,7 +206,16 @@ describe("the specialist catalog", () => {
     expect(screen.getByRole("heading", { name: "Specialists 2" }).closest("section"))
       .toContainElement(screen.getByText("literature-researcher"));
     await user.click(screen.getByRole("button", { name: /literature-researcher/ }));
-    expect(screen.getByRole("dialog", { name: "literature-researcher" })).toHaveTextContent("Finds cited literature");
+    expect(screen.getByTestId("route-path")).toHaveTextContent("/skills/specialists/literature-researcher");
+  });
+
+  it("navigates to /skills/specialists/new when creating a specialist and includes utility OpenCode roles", async () => {
+    const user = userEvent.setup();
+    open();
+    expect(screen.getByText("title")).toBeInTheDocument();
+    expect(screen.getByText("compaction")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "New specialist" }));
+    expect(screen.getByTestId("route-path")).toHaveTextContent("/skills/specialists/new");
   });
 
   it("allows the first specialist to be created when the runtime catalog is empty", async () => {
@@ -200,5 +224,24 @@ describe("the specialist catalog", () => {
     expect(screen.getByRole("button", { name: "New specialist" })).toBeInTheDocument();
     expect(screen.getByText("No specialists yet")).toBeInTheDocument();
     await waitFor(() => expect(listSpecialists).toHaveBeenCalled());
+  });
+
+  it("exposes specialist provider and model management directly inside Specialists", async () => {
+    const user = userEvent.setup();
+    useRuntimeStore.setState({
+      providers: [
+        {
+          id: "bohrium",
+          name: "波尔",
+          models: [{ id: "open-bohrium/qwen3.8-max", name: "Qwen3.8 Max" }],
+        } as never,
+      ],
+    });
+    open();
+    const toggle = screen.getByRole("button", { name: "Manage providers & models" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Model configuration")).toBeInTheDocument();
   });
 });

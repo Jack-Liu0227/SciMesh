@@ -13,6 +13,14 @@ export const REVIEWER_AGENT = "reviewer";
 
 export const AUTO_REVIEW_KEY = "ai4s.autoReview.v1";
 
+/** Host workflow assignments and explicit model probes have their own lifecycle. */
+export function isHostOwnedSession(session: { metadata?: Record<string, unknown> }): boolean {
+  const ai4s = session.metadata?.ai4s;
+  if (typeof ai4s !== "object" || ai4s === null) return false;
+  return ("workflowRunId" in ai4s && typeof ai4s.workflowRunId === "string" && ai4s.workflowRunId.length > 0)
+    || ("source" in ai4s && ai4s.source === "model-validation");
+}
+
 /** The turn the app sends on the session's behalf. Stable text: the thread and
  *  reloaded history recognize it by exact match and hide it, so the user sees
  *  the findings appear after their own work rather than a prompt they never
@@ -61,6 +69,8 @@ export interface AutoReviewGate {
   wasReview: boolean;
   /** A subagent's session: its parent's turn is what gets reviewed. */
   isSubagent: boolean;
+  /** The durable workflow host or explicit model test owns this session. */
+  isHostOwned: boolean;
   /** The runtime exposes the reviewer agent (a custom profile or an older
    *  sidecar may not) — without it the send would fail with "Agent not found". */
   hasReviewer: boolean;
@@ -78,6 +88,7 @@ export function shouldAutoReview(gate: AutoReviewGate): boolean {
     gate.changedFiles &&
     gate.hasReviewer &&
     !gate.wasReview &&
-    !gate.isSubagent
+    !gate.isSubagent &&
+    !gate.isHostOwned
   );
 }

@@ -1,9 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Check, Loader2, Search, X } from "lucide-react";
+import { Loader2, X } from "lucide-react";
 import type { McpServer, ProviderInfo, SkillInfo } from "@ai4s/sdk";
-import { Switch } from "@/components/settings/Section";
-import { flattenModelOptions, selectableModelOptions } from "@/components/settings/modelCatalog";
 import { inputCls } from "@/components/settings/inputCls";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { cn } from "@/lib/cn";
@@ -14,12 +12,18 @@ import {
   MAX_DESCRIPTION,
   MAX_INSTRUCTIONS,
   NATIVE_AGENTS,
-  SPECIALIST_COLORS,
   specialistId,
-  specialistInitial,
   type Specialist,
 } from "@/lib/specialists";
-import { SPECIALIST_ICONS, SpecialistAvatar } from "./SpecialistAvatar";
+import { SpecialistAvatar } from "./SpecialistAvatar";
+import {
+  ColorSwatchPicker,
+  ConnectorScope,
+  IconPicker,
+  ModelAndEffortPicker,
+  SkillScope,
+  SpecialistField,
+} from "./SpecialistFormControls";
 
 /**
  * Create or edit one specialist (#144).
@@ -58,7 +62,7 @@ export function SpecialistEditor({
   onDelete: (id: string) => Promise<void>;
   onClose: () => void;
 }) {
-  const { t } = useTranslation(["pages", "common"]);
+  const { t } = useTranslation(["pages", "common", "settings"]);
   const creating = initial === null;
   const defaultModel = useRuntimeStore((s) => s.defaultModel);
 
@@ -70,6 +74,7 @@ export function SpecialistEditor({
   const [skillScope, setSkillScope] = useState<string[] | null>(initial?.skills ?? null);
   const [blocked, setBlocked] = useState<string[]>(initial?.blockedConnectors ?? []);
   const [model, setModel] = useState(initial?.model ?? "");
+  const [variant, setVariant] = useState(initial?.variant ?? "");
   const [busy, setBusy] = useState<"save" | "delete" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<"delete" | "discard" | null>(null);
@@ -107,6 +112,7 @@ export function SpecialistEditor({
     // rule. Until the list is in, every block stays as it was.
     blockedConnectors: connectors ? blocked.filter((p) => connectorPrefixes.includes(p)) : blocked,
     model,
+    ...(variant || initial?.variant !== undefined ? { variant } : {}),
   };
   const dirty = creating
     ? Boolean(
@@ -117,7 +123,8 @@ export function SpecialistEditor({
         icon ||
         skillScope ||
         blocked.length ||
-        model,
+        model ||
+        variant,
       )
     : JSON.stringify(draft) !== JSON.stringify(normalized(initial));
   const canSave = !idProblem && !descriptionMissing && collisions.length === 0 && (creating || dirty);
@@ -167,22 +174,6 @@ export function SpecialistEditor({
   };
 
   const displayName = id || name.trim() || t("skills.specialists.untitled");
-
-  // The catalog grouped by provider, as Settings › Models lists it.
-  const modelOptions = useMemo(() => flattenModelOptions(providers), [providers]);
-  const modelGroups = useMemo(() => {
-    const map = new Map<string, { name: string; models: { key: string; name: string }[] }>();
-    for (const o of selectableModelOptions(modelOptions)) {
-      const group = map.get(o.providerID) ?? { name: o.providerName, models: [] };
-      group.models.push({ key: o.key, name: o.modelName });
-      map.set(o.providerID, group);
-    }
-    return [...map.values()];
-  }, [modelOptions]);
-  const defaultModelName = modelOptions.find((o) => o.key === defaultModel)?.modelName;
-  // A pinned model the catalog no longer serves stays selectable, so the picker
-  // never claims "default" while the config still pins something else.
-  const unlisted = model && !modelGroups.some((g) => g.models.some((m) => m.key === model)) ? model : null;
 
   return (
     <div
@@ -254,60 +245,17 @@ export function SpecialistEditor({
             )}
           </div>
 
-          <Field label={t("skills.specialists.color")}>
-            <div
-              role="radiogroup"
-              aria-label={t("skills.specialists.color")}
-              className="flex flex-wrap gap-2"
-            >
-              <Swatch
-                label={t("skills.specialists.colors.ink")}
-                selected={color === null}
-                onSelect={() => setColor(null)}
-                className="bg-text"
-              />
-              {SPECIALIST_COLORS.map((c) => (
-                <Swatch
-                  key={c.key}
-                  label={t(`skills.specialists.colors.${c.key}`)}
-                  selected={color?.toUpperCase() === c.hex}
-                  onSelect={() => setColor(c.hex)}
-                  style={{ backgroundColor: c.hex }}
-                />
-              ))}
-            </div>
-          </Field>
+          <ColorSwatchPicker color={color} onChange={setColor} />
 
-          <Field label={t("skills.specialists.icon")}>
-            <div
-              role="radiogroup"
-              aria-label={t("skills.specialists.icon")}
-              className="flex flex-wrap gap-1.5"
-            >
-              <IconChoice
-                label={t("skills.specialists.iconLetter")}
-                selected={icon === null}
-                color={color}
-                onSelect={() => setIcon(null)}
-              >
-                <span className="text-[14px] font-medium">{specialistInitial(displayName)}</span>
-              </IconChoice>
-              {SPECIALIST_ICONS.map(([key, Icon]) => (
-                <IconChoice
-                  key={key}
-                  label={key}
-                  selected={icon === key}
-                  color={color}
-                  onSelect={() => setIcon(key)}
-                >
-                  <Icon size={16} strokeWidth={1.75} />
-                </IconChoice>
-              ))}
-            </div>
-          </Field>
+          <IconPicker
+            displayName={displayName}
+            icon={icon}
+            color={color}
+            onChange={setIcon}
+          />
 
           {/* ---- When to hand it work ---- */}
-          <Field
+          <SpecialistField
             label={t("skills.specialists.whenToUse")}
             htmlFor="specialist-description"
             hint={t("skills.specialists.whenToUseHint")}
@@ -325,10 +273,10 @@ export function SpecialistEditor({
             {touched && descriptionMissing && (
               <p className="mt-1.5 text-[12px] text-error">{t("skills.specialists.whenToUseRequired")}</p>
             )}
-          </Field>
+          </SpecialistField>
 
           {/* ---- How it behaves ---- */}
-          <Field
+          <SpecialistField
             label={t("skills.specialists.instructions")}
             htmlFor="specialist-instructions"
             hint={t("skills.specialists.instructionsHint")}
@@ -342,34 +290,17 @@ export function SpecialistEditor({
               rows={8}
               className={inputCls("h-auto w-full resize-y py-2 leading-relaxed")}
             />
-          </Field>
+          </SpecialistField>
 
-          <Field label={t("skills.specialists.model")} htmlFor="specialist-model">
-            <select
-              id="specialist-model"
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              className={inputCls("w-full")}
-            >
-              <option value="">
-                {defaultModelName
-                  ? t("skills.specialists.modelDefaultNamed", { model: defaultModelName })
-                  : t("skills.specialists.modelDefault")}
-              </option>
-              {unlisted && (
-                <option value={unlisted}>{t("skills.specialists.modelUnlisted", { model: unlisted })}</option>
-              )}
-              {modelGroups.map((g) => (
-                <optgroup key={g.name} label={g.name}>
-                  {g.models.map((m) => (
-                    <option key={m.key} value={m.key}>
-                      {m.name}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-            </select>
-          </Field>
+          <ModelAndEffortPicker
+            providers={providers}
+            defaultModel={defaultModel}
+            model={model}
+            variant={variant}
+            onModelChange={setModel}
+            onVariantChange={setVariant}
+            showEffort={false}
+          />
 
           {/* ---- What it may use ---- */}
           <div className="mt-7 border-t border-faint pt-5">
@@ -381,43 +312,7 @@ export function SpecialistEditor({
 
           <SkillScope skills={skills} scope={skillScope} onChange={setSkillScope} />
 
-          <Field label={t("skills.specialists.connectors")} hint={t("skills.specialists.connectorsHint")}>
-            {connectors === null ? (
-              <p className="text-[13px] text-muted">{t("skills.specialists.connectorsLoading")}</p>
-            ) : connectors.length === 0 ? (
-              <p className="text-[13px] text-muted">{t("skills.specialists.noConnectors")}</p>
-            ) : (
-              <ul className="divide-y divide-[var(--border-faint)] rounded-input border border-border">
-                {connectors.map((c) => {
-                  const prefix = connectorPrefix(c.name);
-                  const on = !blocked.includes(prefix);
-                  return (
-                    <li key={c.name} className="flex items-center gap-3 px-3 py-2">
-                      <span className="min-w-0 flex-1 truncate text-[13px] text-text">{c.name}</span>
-                      {c.status !== "connected" && (
-                        <span className="shrink-0 text-[12px] text-muted">{c.status}</span>
-                      )}
-                      <Switch
-                        checked={on}
-                        label={c.name}
-                        onChange={(next) =>
-                          setBlocked((b) => (next ? b.filter((p) => p !== prefix) : [...b, prefix]))
-                        }
-                      />
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-            {collisions.map(([b, a]) => (
-              <p key={`${b}:${a}`} className="mt-1.5 text-[12px] text-error">
-                {t("skills.specialists.connectorCollision", {
-                  blocked: b,
-                  other: a,
-                })}
-              </p>
-            ))}
-          </Field>
+          <ConnectorScope connectors={connectors} blocked={blocked} onChange={setBlocked} />
         </div>
 
         <footer className="border-t border-faint px-5 py-3">
@@ -506,222 +401,6 @@ function normalized(s: Specialist | null): Specialist | null {
     skills: s.skills,
     blockedConnectors: s.blockedConnectors,
     model: s.model ?? "",
+    ...(s.variant !== undefined ? { variant: s.variant } : {}),
   };
-}
-
-function Field({
-  label,
-  htmlFor,
-  hint,
-  aside,
-  children,
-}: {
-  label: string;
-  htmlFor?: string;
-  hint?: string;
-  aside?: ReactNode;
-  children: ReactNode;
-}) {
-  return (
-    <div className="mt-5">
-      <div className="mb-1.5 flex items-baseline gap-2">
-        <label htmlFor={htmlFor} className="min-w-0 flex-1 text-[13px] font-medium text-text">
-          {label}
-        </label>
-        {aside && <span className="shrink-0 text-[12px] text-muted">{aside}</span>}
-      </div>
-      {hint && <p className="-mt-0.5 mb-2 text-[12px] leading-relaxed text-muted">{hint}</p>}
-      {children}
-    </div>
-  );
-}
-
-function Swatch({
-  label,
-  selected,
-  onSelect,
-  className,
-  style,
-}: {
-  label: string;
-  selected: boolean;
-  onSelect: () => void;
-  className?: string;
-  style?: React.CSSProperties;
-}) {
-  return (
-    <button
-      type="button"
-      role="radio"
-      aria-checked={selected}
-      aria-label={label}
-      title={label}
-      onClick={onSelect}
-      className={cn(
-        "flex h-7 w-7 items-center justify-center rounded-full ring-offset-2 ring-offset-[var(--surface)] transition-shadow",
-        selected ? "ring-2 ring-[var(--text)]" : "hover:ring-2 hover:ring-[var(--border)]",
-      )}
-    >
-      <span className={cn("block h-5 w-5 rounded-full", className)} style={style} />
-    </button>
-  );
-}
-
-/** One icon in the picker. The chosen one takes the specialist's color, so
- *  the grid previews the tile it will make. */
-function IconChoice({
-  label,
-  selected,
-  color,
-  onSelect,
-  children,
-}: {
-  label: string;
-  selected: boolean;
-  color: string | null;
-  onSelect: () => void;
-  children: ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      role="radio"
-      aria-checked={selected}
-      aria-label={label}
-      title={label}
-      onClick={onSelect}
-      className={cn(
-        "flex h-9 w-9 items-center justify-center rounded-[10px] transition-colors",
-        !selected && "text-muted hover:bg-surface-2 hover:text-text",
-        selected && !color && "bg-surface-2 text-text ring-1 ring-[var(--text)]",
-      )}
-      style={
-        selected && color
-          ? { color, backgroundColor: `${color}1F`, boxShadow: `inset 0 0 0 1.5px ${color}` }
-          : undefined
-      }
-    >
-      {children}
-    </button>
-  );
-}
-
-/** Every skill, or only the ones picked — with a filter, because there are
- *  dozens. The list only appears once "Only selected" is chosen; until then
- *  there is nothing to decide. */
-function SkillScope({
-  skills,
-  scope,
-  onChange,
-}: {
-  skills: SkillInfo[];
-  scope: string[] | null;
-  onChange: (scope: string[] | null) => void;
-}) {
-  const { t } = useTranslation("pages");
-  const [query, setQuery] = useState("");
-  const names = useMemo(() => new Set(skills.map((s) => s.name)), [skills]);
-  // Picked skills that are no longer installed stay listed (and removable):
-  // dropping them silently would change what the specialist may use.
-  const missing = (scope ?? []).filter((n) => !names.has(n));
-  const needle = query.trim().toLowerCase();
-  const rows = [
-    ...missing.map((name) => ({
-      name,
-      description: t("skills.specialists.skillMissing"),
-    })),
-    ...[...skills].sort((a, b) => a.name.localeCompare(b.name)),
-  ].filter(
-    (s) => !needle || s.name.toLowerCase().includes(needle) || s.description.toLowerCase().includes(needle),
-  );
-
-  const toggle = (name: string) => {
-    const current = scope ?? [];
-    onChange(current.includes(name) ? current.filter((n) => n !== name) : [...current, name]);
-  };
-
-  return (
-    <Field label={t("skills.specialists.skills")}>
-      <div
-        role="radiogroup"
-        aria-label={t("skills.specialists.skills")}
-        className="inline-flex rounded-input bg-surface-2 p-0.5"
-      >
-        {[
-          { value: false, label: t("skills.specialists.skillsAll") },
-          { value: true, label: t("skills.specialists.skillsSome") },
-        ].map((opt) => (
-          <button
-            key={String(opt.value)}
-            type="button"
-            role="radio"
-            aria-checked={(scope !== null) === opt.value}
-            onClick={() => onChange(opt.value ? (scope ?? []) : null)}
-            className={cn(
-              "rounded-[6px] px-3 py-1 text-[13px] transition-colors",
-              (scope !== null) === opt.value
-                ? "bg-surface text-text shadow-sm"
-                : "text-muted hover:text-text",
-            )}
-          >
-            {opt.label}
-          </button>
-        ))}
-      </div>
-
-      {scope !== null && (
-        <div className="mt-2.5 rounded-input border border-border">
-          <div className="flex items-center gap-2 border-b border-faint px-3">
-            <Search size={13} className="shrink-0 text-muted" />
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={t("skills.specialists.skillsFilter")}
-              aria-label={t("skills.specialists.skillsFilter")}
-              className="h-9 min-w-0 flex-1 bg-transparent text-[13px] text-text outline-none placeholder:text-muted"
-            />
-            <span className="shrink-0 text-[12px] tabular-nums text-muted">
-              {t("skills.specialists.skillsSelected", { count: scope.length })}
-            </span>
-          </div>
-          <ul className="max-h-56 overflow-y-auto py-1">
-            {rows.length === 0 && (
-              <li className="px-3 py-2 text-[13px] text-muted">{t("skills.specialists.skillsNoMatch")}</li>
-            )}
-            {rows.map((s) => {
-              const checked = scope.includes(s.name);
-              return (
-                <li key={s.name}>
-                  <button
-                    type="button"
-                    role="checkbox"
-                    aria-checked={checked}
-                    onClick={() => toggle(s.name)}
-                    title={s.description || undefined}
-                    className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left hover:bg-surface-2"
-                  >
-                    <span
-                      className={cn(
-                        "flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border",
-                        checked ? "border-text bg-text text-bg" : "border-border",
-                      )}
-                    >
-                      {checked && <Check size={11} strokeWidth={2.5} />}
-                    </span>
-                    <span className="shrink-0 text-[13px] text-text">{s.name}</span>
-                    <span className="min-w-0 flex-1 truncate text-[12px] text-muted">{s.description}</span>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-          {scope.length === 0 && (
-            <p className="border-t border-faint px-3 py-2 text-[12px] text-muted">
-              {t("skills.specialists.skillsNone")}
-            </p>
-          )}
-        </div>
-      )}
-    </Field>
-  );
 }

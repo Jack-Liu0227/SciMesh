@@ -168,4 +168,19 @@ describe("AgentModelsCard", () => {
       "opencode/hy3-free",
     ]);
   });
+
+  it("supports two-level Provider -> Model filtering when multiple providers exist", async () => {
+    const multi: ProviderInfo[] = [
+      { id: "magpie", name: "Magpie", models: [{ id: "qwen", name: "Qwen 3.8" }] },
+      { id: "openai", name: "OpenAI", models: [{ id: "gpt-5", name: "GPT-5" }] },
+    ];
+    render(<AgentModelsCard providers={multi} />);
+    const providerSelect = await screen.findByLabelText("Provider for reviewer");
+    await userEvent.selectOptions(providerSelect, "magpie");
+    const modelSelect = screen.getByLabelText("Model for reviewer");
+    expect([...modelSelect.querySelectorAll("optgroup")].map((g) => g.getAttribute("label"))).toEqual([
+      "Magpie",
+    ]);
+    await waitFor(() => expect(setAgentModel).toHaveBeenCalledWith("reviewer", "magpie/qwen"));
+  });
 });

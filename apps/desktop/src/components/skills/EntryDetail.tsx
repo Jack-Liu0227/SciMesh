@@ -25,7 +25,7 @@ export function skillBody(markdown: string): string {
 }
 
 /** A file the desktop can open: an absolute path (the runtime's `<built-in>`
- *  skill has none), and never in the web client, which cannot reach home. */
+ *  skill has none), and never in the web client, which cannot reach the host disk. */
 function readablePath(location?: string): string | null {
   if (!location || !isTauri || isGatewayWeb) return null;
   return /^(\/|[A-Za-z]:[\\/])/.test(location) ? location : null;
@@ -45,7 +45,7 @@ export function EntryDetail({ entry, onClose }: { entry: EntryDetailTarget; onCl
   useEffect(() => {
     if (!path) return;
     let live = true;
-    readArtifact(path, "home")
+    readArtifact(path, "disk")
       .then((file) => {
         if (!live) return;
         if (file?.encoding === "utf8") {
@@ -131,7 +131,7 @@ export function EntryDetail({ entry, onClose }: { entry: EntryDetailTarget; onCl
             </span>
             <button
               onClick={() =>
-                void revealArtifact(path, "home").catch((e) =>
+                void revealArtifact(path, "disk").catch((e) =>
                   toast.error(String(e instanceof Error ? e.message : e)),
                 )
               }

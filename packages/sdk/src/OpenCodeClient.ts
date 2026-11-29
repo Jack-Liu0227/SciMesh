@@ -51,6 +51,7 @@ export interface CustomProviderModel {
   id: string;
   name?: string;
   context?: number;
+  output?: number;
   cost?: {
     input: number;
     output: number;
@@ -295,6 +296,18 @@ function parseModel(model?: string | null): { providerID: string; id: string } |
   const i = model.indexOf("/");
   if (i <= 0 || i >= model.length - 1) return undefined;
   return { providerID: model.slice(0, i), id: model.slice(i + 1) };
+}
+
+function nativeModelReference(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "string") {
+    if (!parseModel(value) || /\s|\0/.test(value)) throw new Error("The runtime returned an invalid model binding");
+    return value;
+  }
+  if (typeof value === "object" && "providerID" in value && "id" in value && typeof value.providerID === "string" && typeof value.id === "string") {
+    return nativeModelReference(`${value.providerID}/${value.id}`);
+  }
+  throw new Error("The runtime returned an invalid model binding");
 }
 
 /** Canonical low→high ordering of reasoning-effort variants across providers.
@@ -604,6 +617,7 @@ export class OpenCodeClient extends BaseAgentRuntime implements AgentRuntime {
    *  the sessions that live in it. */
   private readonly directory: string | null;
   private readonly config: ConfigStore | null;
+  private readonly modelPolicy: ((model: string) => Promise<void>) | null;
   private abort: AbortController | null = null;
   private es: EventSource | null = null;
   /** Closes a stream opened through `eventStream` (see OpenCodeClientOptions). */
@@ -674,6 +688,7 @@ export class OpenCodeClient extends BaseAgentRuntime implements AgentRuntime {
     this.authHeader = this.authToken ? `Basic ${this.authToken}` : null;
     this.directory = opts.directory ?? null;
     this.config = opts.config ?? null;
+    this.modelPolicy = opts.modelPolicy ?? null;
     this.connectTimeoutMs = opts.connectTimeoutMs ?? 5000;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 15000;
     this.eventStream = opts.eventStream ?? null;
@@ -1133,6 +1148,12 @@ export class OpenCodeClient extends BaseAgentRuntime implements AgentRuntime {
     return true;
   }
 
+  async getSessionMeta(sessionId: string): Promise<SessionMeta> {
+    const session = await this.data<WireSession>(await this.get(this.url(this.sessionPath(sessionId))), "Failed to inspect session ownership");
+    if (session.id !== sessionId) throw new Error("The runtime returned a different session identity");
+    return toSessionMeta(session);
+  }
+
   /** Archive a conversation (or restore it with `false`). Recorded in the
    *  session's `metadata`, preserving anything else stored there. */
   async setSessionArchived(sessionId: string, archived: boolean): Promise<void> {
@@ -1346,6 +1367,7 @@ export class OpenCodeClient extends BaseAgentRuntime implements AgentRuntime {
   /** Set the default model in OpenCode's global (app-profile) config. The
    *  runtime picks the edit up within a second; the event stream stays open. */
   async setDefaultModel(model: string): Promise<void> {
+    if (this.modelPolicy) await this.modelPolicy(model);
     await this.patchConfig({ model }, "Failed to set model");
   }
 
@@ -1439,10 +1461,10 @@ export class OpenCodeClient extends BaseAgentRuntime implements AgentRuntime {
         const model = typeof input === "string" ? { id: input } : input;
         const previous = existing[model.id];
         const context = opts.contexts?.[model.id] ?? model.context;
-        const limit =
-          context && context > 0
-            ? { context, output: previous?.limit?.output ?? 0 }
-            : previous?.limit;
+        const output = model.output;
+        const limit = context && context > 0
+          ? { context, output: output ?? previous?.limit?.output ?? 0 }
+          : output !== undefined ? { context: previous?.limit?.context ?? 0, output } : previous?.limit;
         const metadata =
           typeof input === "string"
             ? {}
@@ -1746,6 +1768,32 @@ export class OpenCodeClient extends BaseAgentRuntime implements AgentRuntime {
     this.boundModel.set(sessionId, key);
   }
 
+  private async modelForPolicy(sessionId: string, agent: string | undefined, explicitModel: string | null | undefined): Promise<string> {
+    if (explicitModel !== undefined && explicitModel !== null) {
+      const model = nativeModelReference(explicitModel);
+      if (!model) throw new Error("Select a model before starting the turn");
+      return model;
+    }
+    const session = await this.data<unknown>(await this.get(this.url(this.sessionPath(sessionId))), "Failed to inspect the session model");
+    if (typeof session !== "object" || session === null) throw new Error("The runtime did not return a session model binding");
+    const selectedAgent = agent ?? this.boundAgent.get(sessionId) ?? ("agent" in session && typeof session.agent === "string" ? session.agent : undefined);
+    if (selectedAgent) {
+      const location = "location" in session && typeof session.location === "object" && session.location !== null && "directory" in session.location && typeof session.location.directory === "string" ? session.location.directory : this.directory;
+      const profiles = await this.data<unknown>(await this.get(this.url("/api/agent", location ? { "location[directory]": location } : {})), "Failed to inspect the loaded agent model");
+      if (!Array.isArray(profiles)) throw new Error("The runtime did not return its loaded agents");
+      const profile: unknown = profiles.find((entry: unknown) => typeof entry === "object" && entry !== null && (("id" in entry && entry.id === selectedAgent) || ("name" in entry && entry.name === selectedAgent)));
+      if (typeof profile !== "object" || profile === null) throw new Error("The selected agent is no longer available");
+      const model = nativeModelReference("model" in profile ? profile.model : undefined);
+      if (model) return model;
+    }
+    const sessionModel = nativeModelReference("model" in session ? session.model : undefined);
+    if (sessionModel) return sessionModel;
+    const currentDefault = await this.data<unknown>(await this.get(this.url("/api/model/default", {}, true)), "Failed to inspect the runtime default model");
+    const model = nativeModelReference(currentDefault);
+    if (!model) throw new Error("Select an available model in Settings before starting the turn");
+    return model;
+  }
+
   /** Send a prompt into a session; output streams back via onEvent (SSE).
    *  `agent` pins the turn to an agent (e.g. "plan"); `model`
    *  ("provider/model") and `variant` pin the model and its reasoning effort.
@@ -1760,6 +1808,7 @@ export class OpenCodeClient extends BaseAgentRuntime implements AgentRuntime {
     files?: PromptFile[],
   ): Promise<void> {
     if (agent) await this.bindAgent(sessionId, agent);
+    if (this.modelPolicy) await this.modelPolicy(await this.modelForPolicy(sessionId, agent, model));
     if (model) await this.bindModel(sessionId, model, variant);
     const res = await this.send(
       "POST",
@@ -1918,11 +1967,17 @@ export class OpenCodeClient extends BaseAgentRuntime implements AgentRuntime {
   }
 
   /** Pending permission requests in the workspace (recovery on open). */
-  async listPermissions(_sessionId?: string): Promise<PermissionAskedEvent[]> {
-    const res = await this.get(this.url("/api/permission/request", {}, true));
+  async listPermissions(sessionId?: string): Promise<PermissionAskedEvent[]> {
+    let directory: string | undefined;
+    if (sessionId) {
+      const session = await this.data<unknown>(await this.get(this.url(this.sessionPath(sessionId))), "Failed to locate the approval session");
+      if (typeof session !== "object" || session === null || !("location" in session) || typeof session.location !== "object" || session.location === null || !("directory" in session.location) || typeof session.location.directory !== "string" || !session.location.directory) throw new Error("The approval session has no verified workspace");
+      directory = session.location.directory;
+    }
+    const res = await this.get(this.url("/api/permission/request", directory ? { "location[directory]": directory } : {}, !sessionId));
     if (!res.ok) return [];
     const rows = ((await res.json()) as { data?: WirePermission[] }).data ?? [];
-    return rows.map((p) => {
+    return rows.filter((p) => !sessionId || p.sessionID === sessionId).map((p) => {
       this.requestSessions.set(p.id, p.sessionID);
       return {
         type: "permission.asked" as const,

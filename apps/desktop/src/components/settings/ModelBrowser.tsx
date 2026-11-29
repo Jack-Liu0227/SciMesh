@@ -46,6 +46,7 @@ export function ModelBrowser({ providers, defaultModel, busy, onSelect }: ModelB
   // a distinct problem from a model that vanished, and the only place the list
   // omitting it is explained.
   const retiredDefault = defaultOption?.available === false;
+  const policyDisabledDefault = defaultOption?.userEnabled === false;
   const disabled = busy || pendingModel !== null;
 
   useEffect(() => {
@@ -82,6 +83,15 @@ export function ModelBrowser({ providers, defaultModel, busy, onSelect }: ModelB
   const sameFilter = (a: ModelFilter, b: ModelFilter) =>
     a.kind === b.kind && (a.kind !== "provider" || (b.kind === "provider" && a.providerID === b.providerID));
 
+  const visibleProviders = useMemo(() => {
+    const score = (provider: ProviderInfo) => {
+      if (provider.source === "custom" || provider.source === "overridden") return 0;
+      if (provider.source === "shared") return 1;
+      return 2;
+    };
+    return [...providers].sort((a, b) => score(a) - score(b));
+  }, [providers]);
+
   const emptyText = query.trim()
     ? t("model.noResults", { query: query.trim() })
     : filter.kind === "favorites"
@@ -102,6 +112,7 @@ export function ModelBrowser({ providers, defaultModel, busy, onSelect }: ModelB
           {t("model.retiredDefault", { model: defaultModel })}
         </div>
       )}
+      {policyDisabledDefault && <div className="mb-3 rounded-input border border-warn/30 bg-warn/10 px-3 py-2 text-xs text-warn">{t("modelConfig.disabledOption", { model: defaultOption?.modelName ?? defaultModel })}</div>}
       {defaultModel === null && selectable.length > 0 && (
         <p className="mb-3 text-xs text-muted">{t("model.notSet")}</p>
       )}
@@ -113,14 +124,14 @@ export function ModelBrowser({ providers, defaultModel, busy, onSelect }: ModelB
           <p className="mt-1 text-xs text-muted">{t("model.noProvidersHint")}</p>
         </div>
       ) : (
-        <div className="grid sm:grid-cols-[148px_minmax(0,1fr)]">
-          <nav aria-label={t("model.filtersLabel")} className="border-b border-faint p-2 sm:border-b-0 sm:border-r sm:border-faint">
+        <div className="grid sm:grid-cols-[172px_minmax(0,1fr)]">
+          <nav aria-label={t("model.filtersLabel")} className="max-h-96 overflow-y-auto border-b border-faint p-2 sm:border-b-0 sm:border-r sm:border-faint">
             {filters.map((item) => (
               <FilterButton key={item.filter.kind} label={item.label} count={item.count} recent={item.recent}
                 active={sameFilter(filter, item.filter)} onClick={() => setFilter(item.filter)} />
             ))}
             <div className="my-2 h-px bg-faint" />
-            {providers.map((provider) => {
+            {visibleProviders.map((provider) => {
               // eslint-disable-next-line i18next/no-literal-string -- discriminated-union key, not display text
               const providerFilter: ModelFilter = { kind: "provider", providerID: provider.id };
               // Counts what the filter will actually show — retired models are

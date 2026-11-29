@@ -1,6 +1,7 @@
 // Workspace-per-session behavior: a fresh draft's first message creates a new
 // dated folder by default; an explicit switcher choice pins the destination.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ModelSettingsSnapshot, SaveModelSettings, SessionMeta } from "@ai4s/sdk";
 
 const mocks = vi.hoisted(() => ({
   /** Desktop or plain-browser runtime (drives the isTauri gates). */
@@ -37,7 +38,11 @@ const mocks = vi.hoisted(() => ({
   runShell: vi.fn(),
   renameSessionSpy: vi.fn(),
   /** What listSessions() answers — the runtime's whole history. */
-  sessionList: [] as { id: string; title: string; directory?: string }[],
+  sessionList: [] as SessionMeta[],
+  sessionMetadata: {} as Record<string, SessionMeta>,
+  getSessionMetaSpy: vi.fn(),
+  failSessionMeta: false,
+  sessionMetaGate: null as Promise<void> | null,
   /** Next renameSession call is rejected by the server. */
   failRename: false,
   createSessionSpy: vi.fn(),
@@ -62,6 +67,8 @@ const mocks = vi.hoisted(() => ({
   getMessages: vi.fn(),
   /** Records setDefaultModel calls; `currentModel` is what getDefaultModel returns. */
   setDefaultModelSpy: vi.fn(),
+  modelSettingsSaveSpy: vi.fn(),
+  disabledModels: [] as string[],
   currentModel: null as string | null,
   /** Providers listProviders returns. [] (default) makes loadCatalog's dangling-
    *  model self-heal (#18) a no-op — the model is only "dangling" against a known
@@ -139,6 +146,30 @@ vi.mock("./tauri", () => ({
   moveSessionToProject: mocks.moveSessionToProject,
 }));
 vi.mock("./kernel", () => ({ kernelReset: mocks.kernelReset }));
+vi.mock("./modelSettings", () => {
+  const snapshot = (): ModelSettingsSnapshot => ({
+    revision: "model-settings-r1", applyState: "applied", providers: [], disabledModels: [...mocks.disabledModels], disabledProviders: [],
+    defaultModel: mocks.currentModel, agentModels: {}, agentVariants: {}, references: [], modelTests: [],
+  });
+  return {
+    getModelSettingsClient: () => mocks.isTauri ? {
+      list: async () => snapshot(),
+      save: async (input: SaveModelSettings) => {
+        mocks.modelSettingsSaveSpy(input);
+        if (mocks.failSetModel) throw new Error("Load failed");
+        if (input.change.kind !== "setDefault") throw new Error("Unexpected model settings test operation");
+        if (mocks.disabledModels.includes(input.change.model)) throw new Error(`Model ${input.change.model} is disabled in Settings`);
+        mocks.currentModel = input.change.model;
+        return snapshot();
+      },
+    } : null,
+    readDisabledModelKeys: async () => [...mocks.disabledModels],
+    disabledProviderKeys: () => [],
+    ensureModelEnabled: async (model: string) => {
+      if (mocks.disabledModels.includes(model)) throw new Error(`Model ${model} is disabled in Settings`);
+    },
+  };
+});
 vi.mock("./systemNotification", () => ({
   notifyPermissionRequest: mocks.notifyPermissionRequest,
   notifyTurnComplete: mocks.notifyTurnComplete,
@@ -223,6 +254,12 @@ vi.mock("@ai4s/sdk", () => {
       mocks.forkSessionSpy(sid, messageId);
       mocks.reviewSessionCounter++;
       return `ses_review_${mocks.reviewSessionCounter}`;
+    }
+    async getSessionMeta(sid: string) {
+      mocks.getSessionMetaSpy(sid);
+      if (mocks.sessionMetaGate) await mocks.sessionMetaGate;
+      if (mocks.failSessionMeta) throw new Error("session lookup failed");
+      return mocks.sessionMetadata[sid] ?? { id: sid, title: sid };
     }
     async appendTextPart(sid: string, messageId: string, text: string, partId?: string) {
       mocks.appendTextPartSpy(sid, messageId, text, partId);
@@ -343,10 +380,14 @@ beforeEach(async () => {
   mocks.failReverts = 0;
   mocks.approvalMode = "approve";
   mocks.currentModel = null;
+  mocks.disabledModels = [];
   mocks.providers = [];
   mocks.failSetModel = false;
   mocks.failRename = false;
   mocks.sessionList = [];
+  mocks.sessionMetadata = {};
+  mocks.failSessionMeta = false;
+  mocks.sessionMetaGate = null;
   mocks.reviewSessionCounter = 0;
   mocks.notifyPermissionRequest.mockResolvedValue(true);
   mocks.createSessionSpy.mockClear();
@@ -2097,7 +2138,8 @@ describe("approval mode", () => {
   it("setDefaultModel applies the model and reconnects seamlessly (no manual Connect)", async () => {
     const before = mocks.clientOpts.length;
     await useRuntimeStore.getState().setDefaultModel("anthropic/claude-sonnet-5");
-    expect(mocks.setDefaultModelSpy).toHaveBeenCalledWith("anthropic/claude-sonnet-5");
+    expect(mocks.modelSettingsSaveSpy).toHaveBeenCalledWith({ expectedRevision: "model-settings-r1", change: { kind: "setDefault", model: "anthropic/claude-sonnet-5" } });
+    expect(mocks.setDefaultModelSpy).not.toHaveBeenCalled();
     // A fresh client/event stream replaces the one the config change closed —
     // exactly one reconnect, so switching models never strands the app offline.
     expect(mocks.clientOpts.length - before).toBe(1);
@@ -2209,7 +2251,7 @@ describe("approval mode", () => {
     }
   });
 
-  it("loadCatalog self-heals a dangling default model (#18)", async () => {
+  it("loadCatalog preserves a missing explicit default until the user replaces it", async () => {
     // The stored default points at a provider/model that no longer exists.
     mocks.providers = [
       { id: "anthropic", name: "Anthropic", models: [{ id: "claude-sonnet-5", name: "Sonnet" }] },
@@ -2217,9 +2259,30 @@ describe("approval mode", () => {
     mocks.currentModel = "moonshot/kimi-removed"; // dangling: not in providers
     useRuntimeStore.setState({ switching: false, defaultModel: "moonshot/kimi-removed" });
     await useRuntimeStore.getState().loadCatalog();
-    // Re-pointed to the closest surviving model so sends stop failing "model not found".
-    expect(mocks.setDefaultModelSpy).toHaveBeenCalledWith("anthropic/claude-sonnet-5");
+    // Catalog absence requires an explicit replacement, never a silent model change.
+    expect(mocks.modelSettingsSaveSpy).not.toHaveBeenCalled();
+    expect(mocks.setDefaultModelSpy).not.toHaveBeenCalled();
+    expect(useRuntimeStore.getState().defaultModel).toBe("moonshot/kimi-removed");
+  });
+
+  it("loadCatalog keeps a disabled default visible and marks it unavailable for new selections", async () => {
+    mocks.providers = [{ id: "anthropic", name: "Anthropic", models: [{ id: "claude-sonnet-5", name: "Sonnet" }] }];
+    mocks.currentModel = "anthropic/claude-sonnet-5";
+    mocks.disabledModels = ["anthropic/claude-sonnet-5"];
+    await useRuntimeStore.getState().loadCatalog();
     expect(useRuntimeStore.getState().defaultModel).toBe("anthropic/claude-sonnet-5");
+    expect(useRuntimeStore.getState().providers[0].models[0].userEnabled).toBe(false);
+    expect(mocks.modelSettingsSaveSpy).not.toHaveBeenCalled();
+    expect(mocks.setDefaultModelSpy).not.toHaveBeenCalled();
+  });
+
+  it("setDefaultModel surfaces the host's disabled policy without reconnecting or replacing it", async () => {
+    mocks.disabledModels = ["anthropic/claude-sonnet-5"];
+    const clientsBefore = mocks.clientOpts.length;
+    await expect(useRuntimeStore.getState().setDefaultModel("anthropic/claude-sonnet-5")).rejects.toThrow("disabled in Settings");
+    expect(useRuntimeStore.getState().defaultModel).toBeNull();
+    expect(mocks.clientOpts).toHaveLength(clientsBefore);
+    expect(mocks.setDefaultModelSpy).not.toHaveBeenCalled();
   });
 
   it("loadCatalog leaves a valid default model untouched (#18)", async () => {
@@ -2771,6 +2834,49 @@ describe("auto-review on turn completion", () => {
     expect(useRuntimeStore.getState().runningSessions["ses_1"]).toBeUndefined();
   });
 
+  it.each([
+    { ai4s: { workflowRunId: "workflow-test", nodeId: "analysis" } },
+    { ai4s: { source: "model-validation", testType: "connectivity" } },
+    { ai4s: { source: "model-validation", testType: "tools" } },
+  ])("does not fork a paid review for a host-owned top-level session: %j", async metadata => {
+    armed(["ses_host"], { sessions: [{ id: "ses_host", title: "Host worker", metadata }] });
+    wroteAFile("ses_host");
+    mocks.fireEvent({ type: "session.idle", sessionId: "ses_host" });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(mocks.forkSessionSpy).not.toHaveBeenCalled();
+    expect(reviewCalls()).toEqual([]);
+  });
+
+  it("resolves an unlisted session's authoritative workflow ownership before reviewing", async () => {
+    armed([]);
+    mocks.sessionMetadata.ses_host_race = { id: "ses_host_race", title: "Host worker", metadata: { ai4s: { workflowRunId: "workflow-race" } } };
+    wroteAFile("ses_host_race");
+    mocks.fireEvent({ type: "session.idle", sessionId: "ses_host_race" });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(mocks.getSessionMetaSpy).toHaveBeenCalledWith("ses_host_race");
+    expect(mocks.forkSessionSpy).not.toHaveBeenCalled();
+    expect(reviewCalls()).toEqual([]);
+  });
+
+  it("does not start a paid review when missing session ownership cannot be established", async () => {
+    armed([]); mocks.failSessionMeta = true;
+    wroteAFile("ses_unknown");
+    mocks.fireEvent({ type: "session.idle", sessionId: "ses_unknown" });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(mocks.getSessionMetaSpy).toHaveBeenCalledWith("ses_unknown");
+    expect(mocks.forkSessionSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps auto-review enabled for an ordinary user session discovered after its idle event", async () => {
+    armed([]);
+    mocks.sessionMetadata.ses_external_user = { id: "ses_external_user", title: "User conversation", metadata: { ai4s: { archived: 123 } } };
+    wroteAFile("ses_external_user");
+    mocks.fireEvent({ type: "session.idle", sessionId: "ses_external_user" });
+    await vi.waitFor(() => expect(reviewCalls()).toHaveLength(1));
+    expect(mocks.getSessionMetaSpy).toHaveBeenCalledWith("ses_external_user");
+    expect(mocks.forkSessionSpy).toHaveBeenCalledWith("ses_external_user", undefined);
+  });
+
   it("lets the user stop a background review without adding a fake result", async () => {
     armed(["ses_1"]);
     wroteAFile("ses_1");
@@ -3180,6 +3286,30 @@ describe("turn-completion notification", () => {
     expect(mocks.notifyTurnComplete).toHaveBeenCalledWith(
       expect.objectContaining({ title: "Turn complete", body: "My session" }),
     );
+  });
+
+  it.each([
+    { ai4s: { workflowRunId: "workflow-notify", nodeId: "analysis" } },
+    { ai4s: { source: "model-validation", testType: "connectivity" } },
+    { ai4s: { source: "model-validation", testType: "tools" } },
+  ])("does not emit a native turn notification for a host-owned session: %j", async metadata => {
+    withNotifyOn({ sessions: [{ id: "ses_host_notify", title: "Host worker", metadata }] });
+    mocks.fireEvent({ type: "session.idle", sessionId: "ses_host_notify" });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(mocks.notifyTurnComplete).not.toHaveBeenCalled();
+  });
+
+  it("waits for missing session metadata and suppresses notification when it belongs to the host", async () => {
+    withNotifyOn({ sessions: [] });
+    let release = () => {};
+    mocks.sessionMetaGate = new Promise<void>(resolve => { release = resolve; });
+    mocks.sessionMetadata.ses_unlisted_notify = { id: "ses_unlisted_notify", title: "Host worker", metadata: { ai4s: { workflowRunId: "workflow-unlisted" } } };
+    mocks.fireEvent({ type: "session.idle", sessionId: "ses_unlisted_notify" });
+    expect(mocks.getSessionMetaSpy).toHaveBeenCalledWith("ses_unlisted_notify");
+    expect(mocks.notifyTurnComplete).not.toHaveBeenCalled();
+    release();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(mocks.notifyTurnComplete).not.toHaveBeenCalled();
   });
 
   it("notifies 'failed' when the turn ended in an error", async () => {

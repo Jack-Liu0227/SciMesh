@@ -18,7 +18,8 @@ import { useHoverTracking } from "@/lib/hoverTracking";
 import { ensureSetupProgressListener } from "@/lib/setup";
 import { useOverlayTitlebar, useUiStore } from "@/lib/store";
 import { overlayTitlebarStyle } from "@/lib/titlebar";
-import { ensureJupyter, openExternal, watchFullscreen } from "@/lib/tauri";
+import { ensureJupyter, isTauri, openExternal, watchFullscreen } from "@/lib/tauri";
+import { emitModelSettingsChanged, refreshModelSelectionPolicy } from "@/lib/modelSettings";
 import { useSshStore } from "@/lib/ssh";
 import { useUpdateStore } from "@/lib/update";
 import { isGatewayWeb, gatewayToken, setUnauthorizedHandler } from "@/lib/webMode";
@@ -177,6 +178,23 @@ export function AppShell() {
     void watchFullscreen((fs) => useUiStore.getState().setIsFullscreen(fs)).then((u) => {
       if (cancelled) u();
       else unlisten = u;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // Real-time sync when local OpenCode CLI config changes on disk.
+  useEffect(() => {
+    if (!isTauri) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/event").then(async ({ listen }) => {
+      if (cancelled) return;
+      unlisten = await listen("model-settings-changed", () => {
+        void refreshModelSelectionPolicy().finally(() => emitModelSettingsChanged());
+      });
     });
     return () => {
       cancelled = true;

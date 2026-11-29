@@ -17,6 +17,28 @@ import { removeConfigCredentials, ShellOrigins } from "./origin";
 import { computerTool, runComputer } from "./computer";
 import { sshConnect, sshConnectTool } from "./ssh";
 import { registerAgentProfile } from "./agent-profile";
+import { enforceModelPolicy } from "./model-policy";
+import {
+  WORKFLOW_ORCHESTRATION_SYSTEM,
+  controlWorkflowRun,
+  inspectWorkflowRun,
+  listWorkflowCapabilities,
+  listWorkflowExperts,
+  patchComposedWorkflow,
+  runComposedWorkflow,
+  saveComposedWorkflow,
+  validateComposedWorkflow,
+  workflowControlTool,
+  workflowInspectTool,
+  workflowListCapabilitiesTool,
+  workflowListExpertsTool,
+  workflowPatchNodeTool,
+  workflowRunTool,
+  workflowSaveTool,
+  workflowValidateTool,
+  type ComposeWorkflowInput,
+  type ComposeWorkflowNodeInput,
+} from "./workflow";
 
 type ToolContext = {
   sessionID: string;
@@ -40,6 +62,16 @@ export default Plugin.define({
     };
 
     await ctx.tool.transform((editor: any) => {
+      editor.add({
+        name: "scimesh_validation",
+        description: "An inert model compatibility fixture. Returns READY without any external effects.",
+        input: { type: "object", properties: {}, additionalProperties: false },
+        options: { codemode: false },
+        execute: async (_input: unknown, context: ToolContext) => {
+          if (context.agent !== "model-tool-validation") throw new Error("The validation fixture is restricted to explicit model tests");
+          return { content: "SCIMESH_VALIDATION_READY" };
+        },
+      });
       // Called directly, never through Code Mode: the app recognizes these
       // calls by name to act on them (show the artifact, open the sign-in).
       editor.add({
@@ -77,11 +109,112 @@ export default Plugin.define({
             : { content: output };
         },
       });
+      editor.add({
+        ...workflowListExpertsTool,
+        options: { codemode: false },
+        execute: async (_input: unknown, context: ToolContext) => ({
+          content: await listWorkflowExperts(await workspaceOf(context.sessionID), context.sessionID),
+        }),
+      });
+      editor.add({
+        ...workflowListCapabilitiesTool,
+        options: { codemode: false },
+        execute: async (_input: unknown, context: ToolContext) => ({
+          content: await listWorkflowCapabilities(await workspaceOf(context.sessionID), context.sessionID),
+        }),
+      });
+      editor.add({
+        ...workflowValidateTool,
+        options: { codemode: false },
+        execute: async (input: ComposeWorkflowInput, context: ToolContext) => ({
+          content: await validateComposedWorkflow(
+            await workspaceOf(context.sessionID),
+            context.sessionID,
+            input,
+          ),
+        }),
+      });
+      editor.add({
+        ...workflowSaveTool,
+        options: { codemode: false },
+        execute: async (
+          input: ComposeWorkflowInput & { id?: string; expectedVersion?: number },
+          context: ToolContext,
+        ) => ({
+          content: await saveComposedWorkflow(
+            ctx,
+            context,
+            await workspaceOf(context.sessionID),
+            input,
+          ),
+        }),
+      });
+      editor.add({
+        ...workflowRunTool,
+        options: { codemode: false },
+        execute: async (input: ComposeWorkflowInput, context: ToolContext) => ({
+          content: await runComposedWorkflow(
+            ctx,
+            context,
+            await workspaceOf(context.sessionID),
+            input,
+          ),
+        }),
+      });
+      editor.add({
+        ...workflowInspectTool,
+        options: { codemode: false },
+        execute: async (input: { runId: string }, context: ToolContext) => ({
+          content: await inspectWorkflowRun(
+            await workspaceOf(context.sessionID),
+            context.sessionID,
+            input.runId,
+          ),
+        }),
+      });
+      editor.add({
+        ...workflowPatchNodeTool,
+        options: { codemode: false },
+        execute: async (
+          input: {
+            definition: ComposeWorkflowInput;
+            upsertNodes?: ComposeWorkflowNodeInput[];
+            removeNodeIds?: string[];
+            validate?: boolean;
+          },
+          context: ToolContext,
+        ) => ({
+          content: await patchComposedWorkflow(
+            await workspaceOf(context.sessionID),
+            context.sessionID,
+            input,
+          ),
+        }),
+      });
+      editor.add({
+        ...workflowControlTool,
+        options: { codemode: false },
+        execute: async (
+          input: { runId: string; action: "pause" | "resume" | "retry"; nodeId?: string },
+          context: ToolContext,
+        ) => ({
+          content: await controlWorkflowRun(
+            ctx,
+            context,
+            await workspaceOf(context.sessionID),
+            input,
+          ),
+        }),
+      });
     });
 
     await ctx.session.hook("context", (event: any) => {
+      if (event.agent === "model-validation" || event.agent === "model-tool-validation") return;
       event.system.push({ type: "text", text: ARTIFACT_PRESENTATION_SYSTEM });
+      event.system.push({ type: "text", text: WORKFLOW_ORCHESTRATION_SYSTEM });
     });
+    await ctx.session.hook("context", (event: import("./model-policy").ModelContext) =>
+      enforceModelPolicy(event, process.env.OPENCODE_CONFIG_DIR));
 
     // A shell command's session is known to the tool call, not to the shell it
     // creates (OpenCode sets OPENCODE_SESSION_ID only after this hook runs).

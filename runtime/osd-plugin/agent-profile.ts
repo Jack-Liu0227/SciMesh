@@ -35,7 +35,7 @@ export type AgentProfileContext = {
   readonly session: { prompt(input: Prompt & { sessionID: string; delivery: "queue" | "steer" }): Promise<unknown> };
 };
 
-const reserved = new Set(["build", "plan", "general", "explore", "title", "summary", "compaction", "reviewer"]);
+const reserved = new Set(["build", "plan", "general", "explore", "title", "summary", "compaction", "reviewer", "model-validation", "model-tool-validation"]);
 type Snapshot = { project: Project; roles: Role[]; skills: Skill[]; commands: Command[]; files: ProfileFiles[] };
 
 async function load(

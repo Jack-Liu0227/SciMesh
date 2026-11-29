@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   autoReviewPrompt,
   isMutatingTool,
+  isHostOwnedSession,
   shouldAutoReview,
   type AutoReviewGate,
 } from "./autoReview";
@@ -13,6 +14,7 @@ const ON: AutoReviewGate = {
   changedFiles: true,
   wasReview: false,
   isSubagent: false,
+  isHostOwned: false,
   hasReviewer: true,
 };
 
@@ -58,6 +60,14 @@ describe("shouldAutoReview", () => {
 
   it("does nothing when the runtime has no reviewer agent", () => {
     expect(shouldAutoReview({ ...ON, hasReviewer: false })).toBe(false);
+  });
+
+  it("does not review top-level host assignments or either explicit model test", () => {
+    for (const metadata of [{ ai4s: { workflowRunId: "workflow-123", nodeId: "analysis" } }, { ai4s: { source: "model-validation", testType: "connectivity" } }, { ai4s: { source: "model-validation", testType: "tools" } }]) {
+      expect(shouldAutoReview({ ...ON, isHostOwned: isHostOwnedSession({ metadata }) })).toBe(false);
+    }
+    expect(isHostOwnedSession({ metadata: { ai4s: { archived: 123 } } })).toBe(false);
+    expect(isHostOwnedSession({})).toBe(false);
   });
 });
 

@@ -17,7 +17,8 @@
     "files": "文件",
     "runs": "运行",
     "skills": "技能",
-    "projects": "项目"
+    "projects": "项目",
+    "workflows": "工作流"
   },
   "projects": {
     "heading": "项目",

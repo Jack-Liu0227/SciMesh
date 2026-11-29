@@ -66,6 +66,7 @@
       "../../../runtime/agent-profile/agent": "profile/agent/",
       "../../../runtime/agent-profile/command": "profile/command/",
       "../../../runtime/harness": "harness/",
+      "../../../runtime/workflow": "workflow/",
       "../../../runtime/acp-server": "acp-server/",
       "../../../examples/climate-trends": "examples/climate-trends/"
     },

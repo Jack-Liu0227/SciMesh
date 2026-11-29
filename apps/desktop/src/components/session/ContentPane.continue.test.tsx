@@ -1,7 +1,4 @@
-// A terminal running Claude Code or Codex can continue as a conversation in the
-// app, in the terminal's place.
-import { render, screen, waitFor, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { leaves, useLayoutStore, type PaneContent } from "@/lib/layout";
@@ -9,14 +6,7 @@ import { useRuntimeStore } from "@/lib/runtime";
 import { loadAcpAgents } from "@/lib/acpAgents";
 import { ContentPane } from "./ContentPane";
 
-vi.mock("@/components/terminal/TerminalPane", () => ({
-  TerminalPane: () => <div data-testid="terminal" />,
-}));
-vi.mock("@/lib/tauri", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/tauri")>()),
-  isTauri: true,
-}));
-
+vi.mock("@/components/terminal/TerminalPane", () => ({ TerminalPane: () => <div data-testid="terminal" /> }));
 const adoptAcpSession = vi.fn(async () => {});
 
 function openTerminal(content: PaneContent) {
@@ -27,7 +17,7 @@ function openTerminal(content: PaneContent) {
   return leafId;
 }
 
-describe("continuing a terminal agent as a conversation", () => {
+describe("terminal agents remain terminals in the OpenCode-only release", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("en");
     window.localStorage.clear();
@@ -35,56 +25,12 @@ describe("continuing a terminal agent as a conversation", () => {
     useRuntimeStore.setState({ adoptAcpSession });
   });
 
-  it("adopts the session on its agent and puts the conversation where the terminal was", async () => {
-    const user = userEvent.setup();
-    const leafId = openTerminal({
-      kind: "terminal",
-      cwd: "/ws/project",
-      agent: { kind: "claude", sessionId: "0b1c2d3e-aaaa", running: true },
-    });
-
-    await user.click(screen.getByRole("button", { name: "Open as conversation" }));
-    // Nothing moves until the user confirms.
-    expect(adoptAcpSession).not.toHaveBeenCalled();
-    const dialog = screen.getByRole("alertdialog");
-    expect(dialog).toHaveTextContent("Claude Code");
-    await user.click(within(dialog).getByRole("button", { name: "Open as conversation" }));
-
-    await waitFor(() =>
-      expect(adoptAcpSession).toHaveBeenCalledWith("cli-claude-code", "0b1c2d3e-aaaa", "/ws/project"),
-    );
-    // The agent got its entry, so the conversation reopens on it after a restart.
-    expect(loadAcpAgents().map((a) => a.id)).toEqual(["cli-claude-code"]);
-    const tree = useLayoutStore.getState().tree!;
-    const all = leaves(tree);
-    // The terminal is gone (its shell closes with it); the conversation is there.
-    expect(all.some((l) => l.id === leafId)).toBe(false);
-    expect(all.map((l) => l.sessionId)).toEqual(["0b1c2d3e-aaaa"]);
-  });
-
-  it("leaves the terminal alone when the user cancels", async () => {
-    const user = userEvent.setup();
-    const leafId = openTerminal({
-      kind: "terminal",
-      cwd: "/ws/project",
-      agent: { kind: "codex", sessionId: "019a", running: true },
-    });
-    await user.click(screen.getByRole("button", { name: "Open as conversation" }));
-    await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancel" }));
-    expect(adoptAcpSession).not.toHaveBeenCalled();
-    expect(leaves(useLayoutStore.getState().tree!).map((l) => l.id)).toEqual([leafId]);
-  });
-
-  it("moves a pi session too, on the pi agent", async () => {
-    const user = userEvent.setup();
-    openTerminal({ kind: "terminal", cwd: "/ws/project", agent: { kind: "pi", sessionId: "01a0", running: true } });
-    await user.click(screen.getByRole("button", { name: "Open as conversation" }));
-    await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Open as conversation" }));
-    await waitFor(() => expect(adoptAcpSession).toHaveBeenCalledWith("cli-pi", "01a0", "/ws/project"));
-  });
-
-  it("offers nothing for a plain shell", () => {
-    openTerminal({ kind: "terminal", cwd: "/ws/project" });
+  it.each(["claude", "codex", "pi"] as const)("does not offer an ACP conversation for %s", (kind) => {
+    const leafId = openTerminal({ kind: "terminal", cwd: "/ws/project", agent: { kind, sessionId: "legacy-1", running: true } });
     expect(screen.queryByRole("button", { name: "Open as conversation" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("terminal")).toBeInTheDocument();
+    expect(leaves(useLayoutStore.getState().tree!).map((leaf) => leaf.id)).toEqual([leafId]);
+    expect(adoptAcpSession).not.toHaveBeenCalled();
+    expect(loadAcpAgents()).toEqual([]);
   });
 });

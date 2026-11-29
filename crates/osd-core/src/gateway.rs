@@ -21,8 +21,10 @@ use std::time::{Duration, Instant};
 use crate::artifact_file::{locate_under, mime_for, resolve_under, scope_root};
 use crate::env::Env;
 use crate::opencode_v2 as v2;
+use crate::runtime::{
+    random_hex, runtime_root, server_password, sidecar_url, tighten_private, workspace_dir,
+};
 use crate::termd::{Control, Viewer};
-use crate::runtime::{random_hex, runtime_root, server_password, sidecar_url, tighten_private, workspace_dir};
 
 /// The web client + all `/v1` routes are served on this port when free, so a
 /// bookmarked URL / QR survives restarts; falls back to an ephemeral port.
@@ -30,7 +32,17 @@ const PREFERRED_PORT: u16 = 4098;
 
 /// SPA route roots (client-side routes served by index.html, not the OpenCode
 /// proxy). Everything else that isn't a static asset is proxied to the sidecar.
-const SPA_ROOTS: &[&str] = &["live", "example", "skills", "notebooks", "files", "runs", "projects", "settings"];
+const SPA_ROOTS: &[&str] = &[
+    "live",
+    "example",
+    "skills",
+    "notebooks",
+    "files",
+    "runs",
+    "projects",
+    "settings",
+    "workflows",
+];
 
 // ---- persisted config (app-level, under the runtime root) -------------------
 
@@ -74,6 +86,10 @@ impl Default for Persisted {
 
 fn config_file(env: &Env) -> Result<PathBuf, String> {
     Ok(runtime_root(env)?.join("gateway.txt"))
+}
+
+pub fn gateway_file(env: &Env) -> Result<PathBuf, String> {
+    config_file(env)
 }
 
 pub fn read_persisted(env: &Env) -> Persisted {
@@ -140,7 +156,11 @@ pub fn ensure_token(env: &Env, requested: Option<String>) -> Result<String, Stri
 }
 
 fn normalize_mode(m: &str) -> String {
-    if m == "read-only" { "read-only".into() } else { "full".into() }
+    if m == "read-only" {
+        "read-only".into()
+    } else {
+        "full".into()
+    }
 }
 
 // ---- runtime state ----------------------------------------------------------
@@ -226,7 +246,9 @@ fn redeem_verify(ctx: &Ctx, full: &Path) -> Result<PathBuf, String> {
     // The same folders `fs_base` issues tickets in: the base folder, the host's
     // active workspace (which may sit elsewhere, e.g. `osd server --workspace`),
     // and registered projects.
-    let active = workspace_dir(&ctx.env).ok().and_then(|p| p.canonicalize().ok());
+    let active = workspace_dir(&ctx.env)
+        .ok()
+        .and_then(|p| p.canonicalize().ok());
     if !canon.starts_with(&base)
         && !active.is_some_and(|a| canon.starts_with(a))
         && !crate::project::is_inside_registered_project(&ctx.env, &canon)
@@ -440,11 +462,10 @@ pub fn start_at(
         return Err("gateway token is not set".into());
     }
     stop(env, state);
-    let listener = bind_listener(p.lan, requested)
-        .map_err(|e| match requested {
-            Some(port) => format!("port {port} is not available: {e}"),
-            None => format!("gateway bind failed: {e}"),
-        })?;
+    let listener = bind_listener(p.lan, requested).map_err(|e| match requested {
+        Some(port) => format!("port {port} is not available: {e}"),
+        None => format!("gateway bind failed: {e}"),
+    })?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -491,7 +512,12 @@ pub fn start_at(
             Err(_) => std::thread::sleep(Duration::from_millis(300)),
         }
     });
-    *state.running.lock().unwrap() = Some(Running { port, lan: p.lan, stop: stop_flag, shared });
+    *state.running.lock().unwrap() = Some(Running {
+        port,
+        lan: p.lan,
+        stop: stop_flag,
+        shared,
+    });
     // Record where we ended up, so a CLI on this machine can find us — unless
     // the record already names a DIFFERENT gateway that is still answering.
     //
@@ -553,7 +579,11 @@ fn effective(p: &Persisted) -> Persisted {
     if p.enabled {
         return p.clone();
     }
-    Persisted { lan: false, mode: "full".into(), ..p.clone() }
+    Persisted {
+        lan: false,
+        mode: "full".into(),
+        ..p.clone()
+    }
 }
 
 /// Start on app launch: loopback always, past it if the user left Remote
@@ -639,10 +669,15 @@ impl Request {
         }
         // Guard encoded bodies before allocating. Structure saves also carry
         // file content, whose JSON representation can exceed the default cap.
-        let upload = path == "/v1/fs/upload" || (path.starts_with("/v1/terminals/") && path.ends_with("/paste"));
-        let limit = if upload { MAX_UPLOAD }
-            else if method == "POST" && path == "/v1/structures/save" { MAX_STRUCTURE_BODY }
-            else { MAX_BODY };
+        let upload = path == "/v1/fs/upload"
+            || (path.starts_with("/v1/terminals/") && path.ends_with("/paste"));
+        let limit = if upload {
+            MAX_UPLOAD
+        } else if method == "POST" && path == "/v1/structures/save" {
+            MAX_STRUCTURE_BODY
+        } else {
+            MAX_BODY
+        };
         if content_length > limit {
             return Some(Err(ParseError::TooLarge));
         }
@@ -650,11 +685,20 @@ impl Request {
         if content_length > 0 {
             reader.read_exact(&mut body).ok()?;
         }
-        Some(Ok(Request { method, path, query, headers, body }))
+        Some(Ok(Request {
+            method,
+            path,
+            query,
+            headers,
+            body,
+        }))
     }
 
     fn header(&self, k: &str) -> Option<&str> {
-        self.headers.iter().find(|(hk, _)| hk == k).map(|(_, v)| v.as_str())
+        self.headers
+            .iter()
+            .find(|(hk, _)| hk == k)
+            .map(|(_, v)| v.as_str())
     }
 
     fn query_get(&self, key: &str) -> Option<String> {
@@ -709,7 +753,11 @@ fn audit_call(req: &Request) -> Option<AuditCall> {
     let field = |k: &str| body()[k].as_str().map(str::to_string);
     let words = |text: String| Some(crate::audit::clip(&text, 500));
     let call = |action: &str, target: Option<String>, detail: Option<String>| {
-        Some(AuditCall { action: action.to_string(), target, detail })
+        Some(AuditCall {
+            action: action.to_string(),
+            target,
+            detail,
+        })
     };
     let m = req.method.as_str();
     if let Some(rest) = req.path.strip_prefix("/v1/") {
@@ -720,7 +768,11 @@ fn audit_call(req: &Request) -> Option<AuditCall> {
             ("POST", ["logout"]) => call("logout", None, None),
             ("POST", ["sessions"]) => call("session.create", field("directory"), field("title")),
             ("DELETE", ["sessions", _]) => call("session.delete", id(1), None),
-            ("POST", ["sessions", _, "prompt"]) => call("session.prompt", id(1), words(field("text").unwrap_or_default())),
+            ("POST", ["sessions", _, "prompt"]) => call(
+                "session.prompt",
+                id(1),
+                words(field("text").unwrap_or_default()),
+            ),
             ("POST", ["sessions", _, "abort"]) => call("session.abort", id(1), None),
             ("PATCH", ["sessions", _]) => match body()["archived"].as_bool() {
                 Some(true) => call("session.archive", id(1), None),
@@ -728,29 +780,65 @@ fn audit_call(req: &Request) -> Option<AuditCall> {
                 None => call("session.rename", id(1), field("title")),
             },
             ("POST", ["sessions", _, "move"]) => call("session.move", id(1), field("project")),
-            ("POST", ["questions", _, what @ ("reply" | "reject")]) => {
-                call(&format!("question.{what}"), id(1), words(String::from_utf8_lossy(&req.body).into_owned()))
+            ("POST", ["questions", _, what @ ("reply" | "reject")]) => call(
+                &format!("question.{what}"),
+                id(1),
+                words(String::from_utf8_lossy(&req.body).into_owned()),
+            ),
+            ("POST", ["permissions", _, "reply"]) => {
+                call("permission.reply", id(1), field("reply"))
             }
-            ("POST", ["permissions", _, "reply"]) => call("permission.reply", id(1), field("reply")),
-            ("POST", ["fs", "upload"]) => {
-                call("file.upload", req.query_get("name"), Some(format!("{} bytes", req.body.len())))
-            }
+            ("POST", ["fs", "upload"]) => call(
+                "file.upload",
+                req.query_get("name"),
+                Some(format!("{} bytes", req.body.len())),
+            ),
             ("POST", ["fs", "discard"]) => call("file.discard", req.query_get("name"), None),
             ("POST", ["projects"]) => call("project.create", field("name"), None),
-            ("POST", ["screens"]) => call("screen.new", field("name").filter(|n| !n.is_empty()), Some(format!("{} panes", body()["panes"].as_array().map_or(0, Vec::len)))),
-            ("POST", ["screens", _, "panes"]) => call("screen.add", id(1), words(String::from_utf8_lossy(&req.body).into_owned())),
+            ("POST", ["screens"]) => call(
+                "screen.new",
+                field("name").filter(|n| !n.is_empty()),
+                Some(format!(
+                    "{} panes",
+                    body()["panes"].as_array().map_or(0, Vec::len)
+                )),
+            ),
+            ("POST", ["screens", _, "panes"]) => call(
+                "screen.add",
+                id(1),
+                words(String::from_utf8_lossy(&req.body).into_owned()),
+            ),
             ("DELETE", ["screens", _]) => call("screen.close", id(1), None),
-            ("POST", ["settings", "requests"]) => call("settings.request", None, words(String::from_utf8_lossy(&req.body).into_owned())),
+            ("POST", ["settings", "requests"]) => call(
+                "settings.request",
+                None,
+                words(String::from_utf8_lossy(&req.body).into_owned()),
+            ),
             // A browser saves its whole layout on every change, which is no news.
             // A script or an agent overwriting it whole is: it can undo what the
             // window just did. (`osd screen` edits it in place instead.)
-            ("PUT", ["layout", "desktop"]) if !req.header("user-agent").is_some_and(|ua| ua.contains("Mozilla")) => {
+            ("PUT", ["layout", "desktop"])
+                if !req
+                    .header("user-agent")
+                    .is_some_and(|ua| ua.contains("Mozilla")) =>
+            {
                 call("layout.replace", None, None)
             }
             ("POST", ["terminals", _]) => call("terminal.open", id(1), None),
             ("DELETE", ["terminals", _]) => call("terminal.close", id(1), None),
             ("POST", ["terminals", _, "input"]) => call("terminal.input", id(1), field("data")),
             ("PATCH", ["agent-config"]) => call("config.model", None, field("model")),
+            ("PATCH", ["model-settings"]) => call("config.models", None, None),
+            ("POST", ["model-settings", "test"]) => {
+                call("config.model.test", field("modelId"), None)
+            }
+            ("POST", ["model-settings", "discover"]) => call("config.models.discover", None, None),
+            ("POST", ["workflows"]) | ("POST", ["workflows", "request"]) => {
+                call("workflow.request", field("operation"), None)
+            }
+            ("POST", ["workflows", operation]) => {
+                call("workflow.request", Some((*operation).into()), None)
+            }
             _ => None,
         };
     }
@@ -761,26 +849,49 @@ fn audit_call(req: &Request) -> Option<AuditCall> {
     };
     let id = rest.first().map(|s| s.to_string());
     match (m, rest) {
-        ("POST", []) => call("session.create", body().pointer("/location/directory").and_then(|d| d.as_str()).map(str::to_string), field("title")),
+        ("POST", []) => call(
+            "session.create",
+            body()
+                .pointer("/location/directory")
+                .and_then(|d| d.as_str())
+                .map(str::to_string),
+            field("title"),
+        ),
         ("DELETE", [_]) => call("session.delete", id, None),
         ("PATCH", [_]) => match body()["metadata"]["ai4s"]["archived"].as_u64() {
             Some(_) => call("session.archive", id, None),
             None => call("session.rename", id, field("title")),
         },
-        ("POST", [_, "prompt"]) => call("session.prompt", id, words(field("text").unwrap_or_default())),
+        ("POST", [_, "prompt"]) => call(
+            "session.prompt",
+            id,
+            words(field("text").unwrap_or_default()),
+        ),
         ("POST", [_, "command"]) => {
-            let line = format!("/{} {}", field("name").unwrap_or_default(), field("text").unwrap_or_default());
+            let line = format!(
+                "/{} {}",
+                field("name").unwrap_or_default(),
+                field("text").unwrap_or_default()
+            );
             call("session.command", id, words(line.trim_end().to_string()))
         }
-        ("POST", [_, "shell"]) => call("session.shell", id, words(field("command").unwrap_or_default())),
+        ("POST", [_, "shell"]) => call(
+            "session.shell",
+            id,
+            words(field("command").unwrap_or_default()),
+        ),
         ("POST", [_, "interrupt"]) => call("session.abort", id, None),
         ("POST", [_, "compact"]) => call("session.summarize", id, None),
         ("POST", [_, "fork"]) => call("session.fork", id, None),
         ("POST", [_, "revert", "stage"]) => call("session.revert", id, None),
-        ("POST", [_, "permission", rid, "reply"]) => call("permission.reply", Some(rid.to_string()), field("decision")),
-        ("POST", [_, "form", fid, "reply"]) => {
-            call("question.reply", Some(fid.to_string()), words(String::from_utf8_lossy(&req.body).into_owned()))
+        ("POST", [_, "permission", rid, "reply"]) => {
+            call("permission.reply", Some(rid.to_string()), field("decision"))
         }
+        ("POST", [_, "form", fid, "reply"]) => call(
+            "question.reply",
+            Some(fid.to_string()),
+            words(String::from_utf8_lossy(&req.body).into_owned()),
+        ),
         ("DELETE", [_, "form", fid]) => call("question.reject", Some(fid.to_string()), None),
         _ => None,
     }
@@ -791,21 +902,38 @@ fn audit_call(req: &Request) -> Option<AuditCall> {
 /// past 2 KB), so the log reads `ls -l⏎`, not seven entries.
 static TYPING: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
-fn audit_record(ctx: &Ctx, req: &Request, stream: &TcpStream, mut call: AuditCall, actor: String, status: u16) {
+fn audit_record(
+    ctx: &Ctx,
+    req: &Request,
+    stream: &TcpStream,
+    mut call: AuditCall,
+    actor: String,
+    status: u16,
+) {
     if call.action == "terminal.input" {
         if status != 200 {
             return;
         }
         let data = call.detail.take().unwrap_or_default();
         // The data dir keeps two gateways in one process (tests) apart.
-        let key = format!("{}\0{actor}\0{}", ctx.env.data_dir().display(), call.target.as_deref().unwrap_or(""));
+        let key = format!(
+            "{}\0{actor}\0{}",
+            ctx.env.data_dir().display(),
+            call.target.as_deref().unwrap_or("")
+        );
         let mut typing = TYPING.lock().unwrap_or_else(|e| e.into_inner());
-        let buf = typing.get_or_insert_with(HashMap::new).entry(key.clone()).or_default();
+        let buf = typing
+            .get_or_insert_with(HashMap::new)
+            .entry(key.clone())
+            .or_default();
         buf.push_str(&data);
         if !data.contains(['\r', '\n']) && buf.len() < 2048 {
             return;
         }
-        let line = typing.as_mut().and_then(|t| t.remove(&key)).unwrap_or_default();
+        let line = typing
+            .as_mut()
+            .and_then(|t| t.remove(&key))
+            .unwrap_or_default();
         call.detail = Some(crate::audit::clip(&crate::audit::typed(&line), 2048));
     }
     if call.action == "login" && status != 200 {
@@ -817,7 +945,10 @@ fn audit_record(ctx: &Ctx, req: &Request, stream: &TcpStream, mut call: AuditCal
             time: crate::audit::now(),
             actor,
             ip: stream.peer_addr().ok().map(|a| a.ip().to_string()),
-            via: req.header("x-osd-origin-session").filter(|v| !v.is_empty()).map(str::to_string),
+            via: req
+                .header("x-osd-origin-session")
+                .filter(|v| !v.is_empty())
+                .map(str::to_string),
             action: call.action,
             target: call.target,
             detail: call.detail,
@@ -831,7 +962,11 @@ fn route(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
 
     // Liveness — open (carries no capability).
     if req.method == "GET" && path == "/v1/health" {
-        respond_json(stream, 200, "{\"ok\":true,\"service\":\"open-science-gateway\"}");
+        respond_json(
+            stream,
+            200,
+            "{\"ok\":true,\"service\":\"open-science-gateway\"}",
+        );
         return;
     }
 
@@ -892,7 +1027,11 @@ fn route(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
                  without end)",
                 AGENT_SEND_WINDOW.as_secs() / 60
             );
-            return respond_json(stream, 429, &serde_json::json!({ "error": error }).to_string());
+            return respond_json(
+                stream,
+                429,
+                &serde_json::json!({ "error": error }).to_string(),
+            );
         }
         v1(stream, req, ctx, rest, &who);
         return;
@@ -960,7 +1099,8 @@ fn agent_send_limited(req: &Request, ctx: &Ctx, rest: &str) -> bool {
     let sends = req.method == "POST"
         && match segs.as_slice() {
             ["sessions", _, "prompt"] => true,
-            ["terminals", _, "input"] => json_str_field(&req.body, "data").is_some_and(|d| d.contains('\r') || d.contains('\n')),
+            ["terminals", _, "input"] => json_str_field(&req.body, "data")
+                .is_some_and(|d| d.contains('\r') || d.contains('\n')),
             _ => false,
         };
     if !sends {
@@ -968,7 +1108,11 @@ fn agent_send_limited(req: &Request, ctx: &Ctx, rest: &str) -> bool {
     }
     let now = Instant::now();
     let mut all = ctx.shared.agent_sends.lock().unwrap();
-    all.retain(|_, times| times.last().is_some_and(|t| now.duration_since(*t) < AGENT_SEND_WINDOW));
+    all.retain(|_, times| {
+        times
+            .last()
+            .is_some_and(|t| now.duration_since(*t) < AGENT_SEND_WINDOW)
+    });
     let times = all.entry(origin.to_string()).or_default();
     times.retain(|t| now.duration_since(*t) < AGENT_SEND_WINDOW);
     if times.len() >= AGENT_SEND_LIMIT {
@@ -976,6 +1120,36 @@ fn agent_send_limited(req: &Request, ctx: &Ctx, rest: &str) -> bool {
     }
     times.push(now);
     false
+}
+
+fn check_workflow_origin(req: &Request, ctx: &Ctx, operation: &str) -> Result<(), (u16, String)> {
+    let Some(origin) = req.header("x-osd-origin-session").filter(|o| !o.is_empty()) else {
+        return Ok(());
+    };
+    if matches!(operation, "installEngine" | "setDefaultEngine") {
+        return Err((
+            403,
+            "Agent sessions cannot install or switch workflow engines".into(),
+        ));
+    }
+    if matches!(operation, "start" | "startTemporary" | "fork") {
+        if let Ok(session) = upstream_json(upstream_get(
+            ctx,
+            &format!("/api/session/{}", enc(origin)),
+            &[],
+        )) {
+            if session
+                .pointer("/metadata/ai4s/workflowRunId")
+                .is_some_and(|v| !v.is_null())
+            {
+                return Err((
+                    403,
+                    "Workflow worker sessions cannot recursively start nested workflows".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The folder a request is about: `?dir=` (a session's, checked to be inside
@@ -1011,14 +1185,21 @@ fn session_patch(stream: &mut TcpStream, req: &Request, ctx: &Ctx, id: &str) {
     if let Some(archived) = v["archived"].as_bool() {
         // PATCH replaces `metadata` whole: start from what is there, so other
         // keys (another client's) survive.
-        let current = match upstream_json(upstream_get(ctx, &format!("/api/session/{}", enc(id)), &[])) {
-            Ok(v) => v,
-            Err((status, e)) => return respond_json(stream, status, &err_json(&e)),
-        };
+        let current =
+            match upstream_json(upstream_get(ctx, &format!("/api/session/{}", enc(id)), &[])) {
+                Ok(v) => v,
+                Err((status, e)) => return respond_json(stream, status, &err_json(&e)),
+            };
         let mut metadata = current["metadata"].as_object().cloned().unwrap_or_default();
-        let mut mine = metadata.get(META_NS).and_then(|m| m.as_object().cloned()).unwrap_or_default();
+        let mut mine = metadata
+            .get(META_NS)
+            .and_then(|m| m.as_object().cloned())
+            .unwrap_or_default();
         if archived {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
             mine.insert("archived".into(), serde_json::json!(now));
         } else {
             mine.remove("archived");
@@ -1031,9 +1212,20 @@ fn session_patch(stream: &mut TcpStream, req: &Request, ctx: &Ctx, id: &str) {
         patch.insert("metadata".into(), serde_json::Value::Object(metadata));
     }
     if patch.is_empty() {
-        return respond_json(stream, 400, &err_json("nothing to change: give a title or archived"));
+        return respond_json(
+            stream,
+            400,
+            &err_json("nothing to change: give a title or archived"),
+        );
     }
-    if forward(stream, upstream_patch(ctx, &format!("/api/session/{}", enc(id)), &serde_json::Value::Object(patch).to_string())) {
+    if forward(
+        stream,
+        upstream_patch(
+            ctx,
+            &format!("/api/session/{}", enc(id)),
+            &serde_json::Value::Object(patch).to_string(),
+        ),
+    ) {
         ctx.sessions_changed();
     }
 }
@@ -1045,13 +1237,21 @@ static LAYOUT_EDIT: Mutex<()> = Mutex::new(());
 /// Change the Screens this caller works in — the desktop window's for the
 /// token (which the window shows at once, as it does a token client's change),
 /// an account's own for an account — by editing the saved layout in place.
-fn edit_layout<T>(ctx: &Ctx, who: &Principal, edit: impl FnOnce(&mut serde_json::Value) -> Result<T, String>) -> Result<T, String> {
+fn edit_layout<T>(
+    ctx: &Ctx,
+    who: &Principal,
+    edit: impl FnOnce(&mut serde_json::Value) -> Result<T, String>,
+) -> Result<T, String> {
     let _one = LAYOUT_EDIT.lock().unwrap_or_else(|e| e.into_inner());
     let saved = match who {
-        Principal::Token => crate::web_accounts::read_desktop_layout(&ctx.env).map(|(_, json)| json),
+        Principal::Token => {
+            crate::web_accounts::read_desktop_layout(&ctx.env).map(|(_, json)| json)
+        }
         Principal::User { name, .. } => crate::web_accounts::read_layout(&ctx.env, name),
     };
-    let mut layout: serde_json::Value = saved.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+    let mut layout: serde_json::Value = saved
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default();
     let out = edit(&mut layout)?;
     let json = layout.to_string();
     match who {
@@ -1072,8 +1272,16 @@ fn pane_of(v: &serde_json::Value) -> Result<crate::screens::Pane, String> {
         return Ok(crate::screens::Pane::Session(id.to_string()));
     }
     if !v["terminal"].is_null() {
-        let text = |k: &str| v["terminal"][k].as_str().filter(|s| !s.trim().is_empty()).map(str::to_string);
-        return Ok(crate::screens::Pane::Terminal { cwd: text("cwd"), command: text("command") });
+        let text = |k: &str| {
+            v["terminal"][k]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+        };
+        return Ok(crate::screens::Pane::Terminal {
+            cwd: text("cwd"),
+            command: text("command"),
+        });
     }
     Err("a pane is {\"session\": id} or {\"terminal\": {\"cwd\": dir, \"command\": cmd}}".into())
 }
@@ -1107,13 +1315,26 @@ fn settings_request(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
     let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
     let changes = match body["changes"].as_object() {
         Some(c) if !c.is_empty() => c.clone(),
-        _ => return respond_json(stream, 400, &err_json("nothing to change: {\"changes\": {\"key\": value}}")),
+        _ => {
+            return respond_json(
+                stream,
+                400,
+                &err_json("nothing to change: {\"changes\": {\"key\": value}}"),
+            )
+        }
     };
     let reason = body["reason"].as_str().map(str::trim).unwrap_or("");
     if reason.is_empty() {
-        return respond_json(stream, 400, &err_json("say why (osd: --reason \"…\"): the user reads it before deciding"));
+        return respond_json(
+            stream,
+            400,
+            &err_json("say why (osd: --reason \"…\"): the user reads it before deciding"),
+        );
     }
-    let origin = req.header("x-osd-origin-session").filter(|v| !v.is_empty()).map(str::to_string);
+    let origin = req
+        .header("x-osd-origin-session")
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
     let (id, replaces) = crate::settings_requests::open(true, origin.clone());
     let event = serde_json::json!({
         "id": id,
@@ -1156,7 +1377,12 @@ pub fn settings_answer(env: &Env, id: &str, answer: serde_json::Value) -> bool {
 /// under the project `directory` belongs to.
 fn screen_new(stream: &mut TcpStream, req: &Request, ctx: &Ctx, who: &Principal) {
     let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
-    let panes: Result<Vec<_>, _> = body["panes"].as_array().into_iter().flatten().map(pane_of).collect();
+    let panes: Result<Vec<_>, _> = body["panes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(pane_of)
+        .collect();
     let panes = match panes {
         Ok(p) => p,
         Err(e) => return respond_json(stream, 400, &err_json(&e)),
@@ -1173,8 +1399,14 @@ fn screen_new(stream: &mut TcpStream, req: &Request, ctx: &Ctx, who: &Principal)
         })
         .unwrap_or_default();
     let name = body["name"].as_str().unwrap_or("");
-    match edit_layout(ctx, who, |l| crate::screens::new_screen(l, name, &panes, &project)) {
-        Ok((id, panes)) => respond_json(stream, 200, &serde_json::json!({ "id": id, "panes": panes }).to_string()),
+    match edit_layout(ctx, who, |l| {
+        crate::screens::new_screen(l, name, &panes, &project)
+    }) {
+        Ok((id, panes)) => respond_json(
+            stream,
+            200,
+            &serde_json::json!({ "id": id, "panes": panes }).to_string(),
+        ),
         Err(e) => respond_json(stream, 400, &err_json(&e)),
     }
 }
@@ -1183,7 +1415,162 @@ fn screen_new(stream: &mut TcpStream, req: &Request, ctx: &Ctx, who: &Principal)
 /// `rest` is the path after `/v1/`.
 fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Principal) {
     let segs: Vec<&str> = rest.trim_matches('/').split('/').collect();
+    // These are host-wide settings and durable research jobs. A web account
+    // must not gain the desktop owner's configuration or execution privileges.
+    if matches!(segs.first(), Some(&"model-settings" | &"workflows"))
+        && !matches!(who, Principal::Token)
+    {
+        return respond_json(
+            stream,
+            403,
+            &err_json("model settings and workflows are the desktop owner's"),
+        );
+    }
     match (req.method.as_str(), segs.as_slice()) {
+        ("GET", ["model-settings"]) => {
+            respond_host_result(stream, crate::model_settings::list(&ctx.env))
+        }
+        ("PATCH", ["model-settings"]) => {
+            let input =
+                match serde_json::from_slice::<crate::model_settings::SaveModelSettings>(&req.body)
+                {
+                    Ok(input) => input,
+                    Err(error) => {
+                        return respond_json(
+                            stream,
+                            400,
+                            &err_json(&format!("Invalid model settings request: {error}")),
+                        )
+                    }
+                };
+            respond_host_result(
+                stream,
+                crate::workflow_runtime::configuration_guard(&ctx.env, || {
+                    crate::model_settings::save(&ctx.env, input)
+                }),
+            );
+        }
+        ("POST", ["model-settings", "discover"]) => {
+            let input = match serde_json::from_slice::<crate::model_settings::DiscoverModelSettings>(
+                &req.body,
+            ) {
+                Ok(input) => input,
+                Err(error) => {
+                    return respond_json(
+                        stream,
+                        400,
+                        &err_json(&format!("Invalid discovery request: {error}")),
+                    )
+                }
+            };
+            respond_host_result(stream, crate::model_settings::discover(&ctx.env, input));
+        }
+        ("POST", ["model-settings", "test"]) => {
+            let input = match serde_json::from_slice::<crate::workflow_runtime::ModelTestRequest>(
+                &req.body,
+            ) {
+                Ok(input) => input,
+                Err(error) => {
+                    return respond_json(
+                        stream,
+                        400,
+                        &err_json(&format!("Invalid model test request: {error}")),
+                    )
+                }
+            };
+            respond_host_result(
+                stream,
+                Ok(crate::workflow_runtime::test_model(&ctx.env, input)),
+            );
+        }
+        ("POST", ["workflows"]) | ("POST", ["workflows", "request"]) => {
+            let input = match serde_json::from_slice::<WorkflowGatewayRequest>(&req.body) {
+                Ok(input) => input,
+                Err(error) => {
+                    return respond_json(
+                        stream,
+                        400,
+                        &err_json(&format!("Invalid workflow request: {error}")),
+                    )
+                }
+            };
+            if let Err((code, msg)) = check_workflow_origin(req, ctx, &input.operation) {
+                return respond_json(stream, code, &err_json(&msg));
+            }
+            respond_host_result(
+                stream,
+                crate::workflow_runtime::api(
+                    &ctx.env,
+                    input.workspace.as_deref(),
+                    &input.operation,
+                    input.input,
+                ),
+            );
+        }
+        ("POST", ["workflows", operation]) => {
+            let input = match serde_json::from_slice::<WorkflowGatewayInput>(&req.body) {
+                Ok(input) => input,
+                Err(error) => {
+                    return respond_json(
+                        stream,
+                        400,
+                        &err_json(&format!("Invalid workflow request: {error}")),
+                    )
+                }
+            };
+            if let Err((code, msg)) = check_workflow_origin(req, ctx, operation) {
+                return respond_json(stream, code, &err_json(&msg));
+            }
+            respond_host_result(
+                stream,
+                crate::workflow_runtime::api(
+                    &ctx.env,
+                    input.workspace.as_deref(),
+                    operation,
+                    input.input,
+                ),
+            );
+        }
+        ("GET", ["workflows"]) => {
+            respond_host_result(
+                stream,
+                crate::workflow_runtime::api(
+                    &ctx.env,
+                    req.query_get("workspace").as_deref(),
+                    "list",
+                    serde_json::Value::Null,
+                ),
+            );
+        }
+        (
+            "GET",
+            ["workflows", operation @ ("list" | "experts" | "inspect" | "events" | "export")],
+        ) => {
+            let input = match req
+                .query_get("input")
+                .as_deref()
+                .map(serde_json::from_str::<serde_json::Value>)
+                .transpose()
+            {
+                Ok(input) => input.unwrap_or(serde_json::Value::Null),
+                Err(error) => {
+                    return respond_json(
+                        stream,
+                        400,
+                        &err_json(&format!("Invalid workflow query: {error}")),
+                    )
+                }
+            };
+            respond_host_result(
+                stream,
+                crate::workflow_runtime::api(
+                    &ctx.env,
+                    req.query_get("workspace").as_deref(),
+                    operation,
+                    input,
+                ),
+            );
+        }
         ("GET", ["whoami"]) => {
             let mode = if ctx.read_only() { "read-only" } else { "full" };
             let user = match who {
@@ -1202,10 +1589,18 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
             respond_json(stream, 200, &payload.to_string());
         }
         ("GET", ["sessions"]) => {
-            match upstream_json(upstream_get(ctx, "/api/session", &[("limit", "200"), ("order", "desc")])) {
+            match upstream_json(upstream_get(
+                ctx,
+                "/api/session",
+                &[("limit", "200"), ("order", "desc")],
+            )) {
                 Ok(list) => {
-                    let sessions: Vec<serde_json::Value> =
-                        list.as_array().into_iter().flatten().map(v2::session).collect();
+                    let sessions: Vec<serde_json::Value> = list
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(v2::session)
+                        .collect();
                     respond_json(stream, 200, &serde_json::Value::Array(sessions).to_string());
                 }
                 Err((status, e)) => respond_json(stream, status, &err_json(&e)),
@@ -1244,12 +1639,17 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
             }
         }
         ("DELETE", ["sessions", id]) => {
-            if forward(stream, upstream_delete(ctx, &format!("/api/session/{}", enc(id)))) {
+            if forward(
+                stream,
+                upstream_delete(ctx, &format!("/api/session/{}", enc(id))),
+            ) {
                 ctx.sessions_changed();
             }
         }
         ("GET", ["sessions", id, "messages"]) => match history(ctx, id) {
-            Ok(messages) => respond_json(stream, 200, &serde_json::Value::Array(messages).to_string()),
+            Ok(messages) => {
+                respond_json(stream, 200, &serde_json::Value::Array(messages).to_string())
+            }
             Err((status, e)) => respond_json(stream, status, &err_json(&e)),
         },
         // `model` ("provider/model") and `agent` are what make a scripted run
@@ -1279,24 +1679,45 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
             };
             if let Some(agent) = json_str_field(&req.body, "agent").filter(|a| !a.is_empty()) {
                 let body = serde_json::json!({ "agent": agent }).to_string();
-                if let Err((status, e)) = upstream_json(upstream_post(ctx, &format!("/api/session/{}/agent", enc(id)), &[], &body)) {
+                if let Err((status, e)) = upstream_json(upstream_post(
+                    ctx,
+                    &format!("/api/session/{}/agent", enc(id)),
+                    &[],
+                    &body,
+                )) {
                     return respond_json(stream, status, &err_json(&e));
                 }
             }
             if let Some(model) = model {
                 let body = serde_json::json!({ "model": model }).to_string();
-                if let Err((status, e)) = upstream_json(upstream_post(ctx, &format!("/api/session/{}/model", enc(id)), &[], &body)) {
+                if let Err((status, e)) = upstream_json(upstream_post(
+                    ctx,
+                    &format!("/api/session/{}/model", enc(id)),
+                    &[],
+                    &body,
+                )) {
                     return respond_json(stream, status, &err_json(&e));
                 }
             }
             let body = serde_json::json!({ "text": text }).to_string();
-            forward(stream, upstream_post(ctx, &format!("/api/session/{}/prompt", enc(id)), &[], &body));
+            forward(
+                stream,
+                upstream_post(ctx, &format!("/api/session/{}/prompt", enc(id)), &[], &body),
+            );
         }
         // Whether a turn is still running. `prompt` returns as soon as the turn
         // is ACCEPTED, so without this there is nothing for a script to wait on.
         ("GET", ["sessions", id, "status"]) => session_status(stream, ctx, id),
         ("POST", ["sessions", id, "abort"]) => {
-            forward(stream, upstream_post(ctx, &format!("/api/session/{}/interrupt", enc(id)), &[], "{}"));
+            forward(
+                stream,
+                upstream_post(
+                    ctx,
+                    &format!("/api/session/{}/interrupt", enc(id)),
+                    &[],
+                    "{}",
+                ),
+            );
         }
         // Permission requests and questions are listed per folder: `?dir=`
         // names a session's folder, else the host's.
@@ -1316,36 +1737,64 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
         },
         // OpenCode answers a request under its session; `/v1` callers name only
         // the request, so it is found among the folder's open ones first.
-        ("POST", ["permissions", rid, "reply"]) => match find_request(ctx, req, "/api/permission/request", rid) {
-            Ok(p) => {
-                let decision = json_str_field(&req.body, "reply").unwrap_or_else(|| "reject".into());
-                let body = serde_json::json!({ "decision": decision }).to_string();
-                let sid = p["sessionID"].as_str().unwrap_or_default();
-                forward(stream, upstream_post(ctx, &format!("/api/session/{}/permission/{}/reply", enc(sid), enc(rid)), &[], &body));
+        ("POST", ["permissions", rid, "reply"]) => {
+            match find_request(ctx, req, "/api/permission/request", rid) {
+                Ok(p) => {
+                    let decision =
+                        json_str_field(&req.body, "reply").unwrap_or_else(|| "reject".into());
+                    let body = serde_json::json!({ "decision": decision }).to_string();
+                    let sid = p["sessionID"].as_str().unwrap_or_default();
+                    forward(
+                        stream,
+                        upstream_post(
+                            ctx,
+                            &format!("/api/session/{}/permission/{}/reply", enc(sid), enc(rid)),
+                            &[],
+                            &body,
+                        ),
+                    );
+                }
+                Err((status, e)) => respond_json(stream, status, &err_json(&e)),
             }
-            Err((status, e)) => respond_json(stream, status, &err_json(&e)),
-        },
+        }
         // `{"answers": [[label, …], …]}`, one list per question, or reject to
         // let the agent go on without an answer.
-        ("POST", ["questions", rid, what @ ("reply" | "reject")]) => match find_request(ctx, req, "/api/form", rid) {
-            Ok(form) => {
-                let sid = form["sessionID"].as_str().unwrap_or_default();
-                let path = format!("/api/session/{}/form/{}", enc(sid), enc(rid));
-                if *what == "reply" {
-                    let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
-                    let body = serde_json::json!({ "answer": v2::form_answer(&form, &v["answers"]) }).to_string();
-                    forward(stream, upstream_post(ctx, &format!("{path}/reply"), &[], &body));
-                } else {
-                    forward(stream, upstream_delete(ctx, &path));
+        ("POST", ["questions", rid, what @ ("reply" | "reject")]) => {
+            match find_request(ctx, req, "/api/form", rid) {
+                Ok(form) => {
+                    let sid = form["sessionID"].as_str().unwrap_or_default();
+                    let path = format!("/api/session/{}/form/{}", enc(sid), enc(rid));
+                    if *what == "reply" {
+                        let v: serde_json::Value =
+                            serde_json::from_slice(&req.body).unwrap_or_default();
+                        let body =
+                            serde_json::json!({ "answer": v2::form_answer(&form, &v["answers"]) })
+                                .to_string();
+                        forward(
+                            stream,
+                            upstream_post(ctx, &format!("{path}/reply"), &[], &body),
+                        );
+                    } else {
+                        forward(stream, upstream_delete(ctx, &path));
+                    }
                 }
+                Err((status, e)) => respond_json(stream, status, &err_json(&e)),
             }
-            Err((status, e)) => respond_json(stream, status, &err_json(&e)),
-        },
+        }
         ("GET", ["sessions", "find"]) => {
             let q = req.query_get("q").unwrap_or_default();
-            let limit = req.query_get("limit").and_then(|v| v.parse().ok()).unwrap_or(20);
-            match crate::runtime::runtime_root(&ctx.env).and_then(|root| crate::session_find::find(&root, &q, limit)) {
-                Ok(found) => respond_json(stream, 200, &serde_json::to_string(&found).unwrap_or_else(|_| "[]".into())),
+            let limit = req
+                .query_get("limit")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(20);
+            match crate::runtime::runtime_root(&ctx.env)
+                .and_then(|root| crate::session_find::find(&root, &q, limit))
+            {
+                Ok(found) => respond_json(
+                    stream,
+                    200,
+                    &serde_json::to_string(&found).unwrap_or_else(|_| "[]".into()),
+                ),
                 Err(e) => respond_json(stream, 400, &err_json(&e)),
             }
         }
@@ -1357,7 +1806,11 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
             match crate::session_sync::move_session_to_project(&ctx.env, id, &project) {
                 Ok(moved) => {
                     ctx.sessions_changed();
-                    respond_json(stream, 200, &serde_json::to_string(&moved).unwrap_or_else(|_| "{}".into()));
+                    respond_json(
+                        stream,
+                        200,
+                        &serde_json::to_string(&moved).unwrap_or_else(|_| "{}".into()),
+                    );
                 }
                 Err(e) => respond_json(stream, 400, &err_json(&e)),
             }
@@ -1366,44 +1819,97 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
         ("GET", ["structures", "read"]) => {
             let root = match fs_base(ctx, req) {
                 Ok(root) => root,
-                Err(e) => return respond_json(stream, 400, &serde_json::json!({"code":"invalid_path", "message":e}).to_string()),
+                Err(e) => {
+                    return respond_json(
+                        stream,
+                        400,
+                        &serde_json::json!({"code":"invalid_path", "message":e}).to_string(),
+                    )
+                }
             };
             match crate::structure_file::read(&root, &req.query_get("path").unwrap_or_default()) {
-                Ok(value) => respond_json(stream, 200, &serde_json::to_string(&value).unwrap_or_default()),
-                Err(error) => respond_json(stream, error.status_code(), &serde_json::to_string(&error).unwrap_or_default()),
+                Ok(value) => respond_json(
+                    stream,
+                    200,
+                    &serde_json::to_string(&value).unwrap_or_default(),
+                ),
+                Err(error) => respond_json(
+                    stream,
+                    error.status_code(),
+                    &serde_json::to_string(&error).unwrap_or_default(),
+                ),
             }
         }
         ("POST", ["structures", "save"]) => {
             #[derive(serde::Deserialize)]
             #[serde(rename_all = "camelCase", deny_unknown_fields)]
             struct Input {
-                path: String, root: Option<String>, directory: Option<String>,
-                content: String, expected_hash: String, operation_id: String,
+                path: String,
+                root: Option<String>,
+                directory: Option<String>,
+                content: String,
+                expected_hash: String,
+                operation_id: String,
             }
             let input: Input = match serde_json::from_slice(&req.body) {
                 Ok(input) => input,
                 Err(_) => return respond_json(stream, 400, &serde_json::json!({"code":"invalid_request", "message":"invalid structure save request"}).to_string()),
             };
-            let root = match crate::structure_file::workspace_root(&ctx.env, input.root.as_deref(), input.directory.as_deref()) {
+            let root = match crate::structure_file::workspace_root(
+                &ctx.env,
+                input.root.as_deref(),
+                input.directory.as_deref(),
+            ) {
                 Ok(root) => root,
-                Err(e) => return respond_json(stream, 400, &serde_json::json!({"code":"invalid_path", "message":e}).to_string()),
+                Err(e) => {
+                    return respond_json(
+                        stream,
+                        400,
+                        &serde_json::json!({"code":"invalid_path", "message":e}).to_string(),
+                    )
+                }
             };
-            match crate::structure_file::save(&root, crate::structure_file::SaveRequest {
-                path: input.path, content: input.content,
-                expected_hash: input.expected_hash, operation_id: input.operation_id,
-            }) {
-                Ok(value) => respond_json(stream, 200, &serde_json::to_string(&value).unwrap_or_default()),
-                Err(error) => respond_json(stream, error.status_code(), &serde_json::to_string(&error).unwrap_or_default()),
+            match crate::structure_file::save(
+                &root,
+                crate::structure_file::SaveRequest {
+                    path: input.path,
+                    content: input.content,
+                    expected_hash: input.expected_hash,
+                    operation_id: input.operation_id,
+                },
+            ) {
+                Ok(value) => respond_json(
+                    stream,
+                    200,
+                    &serde_json::to_string(&value).unwrap_or_default(),
+                ),
+                Err(error) => respond_json(
+                    stream,
+                    error.status_code(),
+                    &serde_json::to_string(&error).unwrap_or_default(),
+                ),
             }
         }
         ("GET", ["journal", "status"]) => match crate::journal::status(&ctx.env) {
-            Ok(value) => respond_json(stream, 200, &serde_json::to_string(&value).unwrap_or_default()),
-            Err(error) => respond_json(stream, 503, &serde_json::to_string(&error).unwrap_or_default()),
+            Ok(value) => respond_json(
+                stream,
+                200,
+                &serde_json::to_string(&value).unwrap_or_default(),
+            ),
+            Err(error) => respond_json(
+                stream,
+                503,
+                &serde_json::to_string(&error).unwrap_or_default(),
+            ),
         },
         ("POST", ["journal", "lookup"]) => {
             let query = json_str_field(&req.body, "query").unwrap_or_default();
             match crate::journal::lookup(&ctx.env, &query) {
-                Ok(value) => respond_json(stream, 200, &serde_json::to_string(&value).unwrap_or_default()),
+                Ok(value) => respond_json(
+                    stream,
+                    200,
+                    &serde_json::to_string(&value).unwrap_or_default(),
+                ),
                 Err(error) => {
                     let status = match error.code {
                         crate::journal::JournalErrorCode::RateLimited => 429,
@@ -1411,7 +1917,11 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
                         crate::journal::JournalErrorCode::NotFound => 404,
                         _ => 503,
                     };
-                    respond_json(stream, status, &serde_json::to_string(&error).unwrap_or_default());
+                    respond_json(
+                        stream,
+                        status,
+                        &serde_json::to_string(&error).unwrap_or_default(),
+                    );
                 }
             }
         }
@@ -1432,7 +1942,11 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
         // Read-only projects + runs (local state the sidecar doesn't own) so the
         // web client can see existing projects and run history.
         ("GET", ["projects"]) => match crate::project::list_projects(&ctx.env) {
-            Ok(list) => respond_json(stream, 200, &serde_json::to_string(&list).unwrap_or_else(|_| "[]".into())),
+            Ok(list) => respond_json(
+                stream,
+                200,
+                &serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()),
+            ),
             Err(e) => respond_json(stream, 500, &err_json(&e)),
         },
         // Creating a project is a folder + metadata + the agent harness — no
@@ -1453,7 +1967,11 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
             }
         }
         ("GET", ["runs"]) => match crate::runs::list_runs(&ctx.env) {
-            Ok(list) => respond_json(stream, 200, &serde_json::to_string(&list).unwrap_or_else(|_| "[]".into())),
+            Ok(list) => respond_json(
+                stream,
+                200,
+                &serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()),
+            ),
             Err(e) => respond_json(stream, 500, &err_json(&e)),
         },
         ("POST", ["runs"]) => record_run(stream, req, ctx),
@@ -1461,7 +1979,11 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
             let q = req.query_get("q").unwrap_or_else(|| "{}".into());
             match serde_json::from_str::<crate::runs_index::RunQuery>(&q) {
                 Ok(query) => match crate::runs_index::query_runs_cmd(&ctx.env, query) {
-                    Ok(page) => respond_json(stream, 200, &serde_json::to_string(&page).unwrap_or_else(|_| "{}".into())),
+                    Ok(page) => respond_json(
+                        stream,
+                        200,
+                        &serde_json::to_string(&page).unwrap_or_else(|_| "{}".into()),
+                    ),
                     Err(e) => respond_json(stream, 500, &err_json(&e)),
                 },
                 Err(e) => respond_json(stream, 400, &err_json(&format!("bad query: {e}"))),
@@ -1480,13 +2002,18 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
         ("GET", ["provenance"]) => {
             let path = req.query_get("path").unwrap_or_default();
             match fs_base(ctx, req).and_then(|root| crate::provenance::versions_for(&root, &path)) {
-                Ok(list) => respond_json(stream, 200, &serde_json::to_string(&list).unwrap_or_else(|_| "[]".into())),
+                Ok(list) => respond_json(
+                    stream,
+                    200,
+                    &serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()),
+                ),
                 Err(e) => respond_json(stream, 400, &err_json(&e)),
             }
         }
         ("GET", ["provenance", "lockfile"]) => {
             let hash = req.query_get("hash").unwrap_or_default();
-            match fs_base(ctx, req).and_then(|root| crate::provenance::read_lockfile(&root, &hash)) {
+            match fs_base(ctx, req).and_then(|root| crate::provenance::read_lockfile(&root, &hash))
+            {
                 Ok(text) => respond(stream, 200, "text/plain; charset=utf-8", text.as_bytes()),
                 Err(e) => respond_json(stream, 404, &err_json(&e)),
             }
@@ -1499,18 +2026,25 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
         ("GET", ["mux"]) => mux_open(stream, ctx),
         ("POST", ["mux", id]) => mux_change(stream, req, ctx, id, who),
         ("POST", ["logout"]) => match who {
-            Principal::User { session, .. } => match crate::web_accounts::logout(&ctx.env, session) {
+            Principal::User { session, .. } => match crate::web_accounts::logout(&ctx.env, session)
+            {
                 Ok(()) => respond_json(stream, 200, "{\"ok\":true}"),
                 Err(e) => respond_json(stream, 500, &err_json(&e)),
             },
-            Principal::Token => respond_json(stream, 400, "{\"error\":\"not signed in with an account\"}"),
+            Principal::Token => {
+                respond_json(stream, 400, "{\"error\":\"not signed in with an account\"}")
+            }
         },
         ("GET", ["me", "layout"]) => match who {
-            Principal::User { name, .. } => match crate::web_accounts::read_layout(&ctx.env, name) {
-                Some(json) => respond_json(stream, 200, &json),
-                None => respond_json(stream, 200, "null"),
-            },
-            Principal::Token => respond_json(stream, 400, "{\"error\":\"not signed in with an account\"}"),
+            Principal::User { name, .. } => {
+                match crate::web_accounts::read_layout(&ctx.env, name) {
+                    Some(json) => respond_json(stream, 200, &json),
+                    None => respond_json(stream, 200, "null"),
+                }
+            }
+            Principal::Token => {
+                respond_json(stream, 400, "{\"error\":\"not signed in with an account\"}")
+            }
         },
         ("PUT", ["me", "layout"]) => match who {
             Principal::User { name, .. } => {
@@ -1520,21 +2054,31 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
                     Err(e) => respond_json(stream, 400, &err_json(&e)),
                 }
             }
-            Principal::Token => respond_json(stream, 400, "{\"error\":\"not signed in with an account\"}"),
+            Principal::Token => {
+                respond_json(stream, 400, "{\"error\":\"not signed in with an account\"}")
+            }
         },
         // The desktop window's Screens, which a token client mirrors (polling
         // with `since`, answered 204 while nothing changed). An account has its
         // own Screens and no view of the window's.
-        ("GET", ["layout", "desktop"]) if matches!(who, Principal::User { .. }) => {
-            respond_json(stream, 403, "{\"error\":\"an account keeps its own layout\"}")
-        }
-        ("GET", ["layout", "desktop"]) => match crate::web_accounts::read_desktop_layout(&ctx.env) {
-            Some((rev, _)) if req.query_get("since").and_then(|v| v.parse::<u64>().ok()) == Some(rev) => {
-                respond(stream, 204, "application/json", b"")
+        ("GET", ["layout", "desktop"]) if matches!(who, Principal::User { .. }) => respond_json(
+            stream,
+            403,
+            "{\"error\":\"an account keeps its own layout\"}",
+        ),
+        ("GET", ["layout", "desktop"]) => {
+            match crate::web_accounts::read_desktop_layout(&ctx.env) {
+                Some((rev, _))
+                    if req.query_get("since").and_then(|v| v.parse::<u64>().ok()) == Some(rev) =>
+                {
+                    respond(stream, 204, "application/json", b"")
+                }
+                Some((rev, json)) => {
+                    respond_json(stream, 200, &format!("{{\"rev\":{rev},\"layout\":{json}}}"))
+                }
+                None => respond_json(stream, 200, "{\"rev\":0,\"layout\":null}"),
             }
-            Some((rev, json)) => respond_json(stream, 200, &format!("{{\"rev\":{rev},\"layout\":{json}}}")),
-            None => respond_json(stream, 200, "{\"rev\":0,\"layout\":null}"),
-        },
+        }
         // Only the token shares the window's Screens; an account has its own.
         ("PUT", ["layout", "desktop"]) => match who {
             Principal::Token => {
@@ -1549,7 +2093,11 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
                     Err(e) => respond_json(stream, 400, &err_json(&e)),
                 }
             }
-            Principal::User { .. } => respond_json(stream, 403, "{\"error\":\"an account keeps its own layout\"}"),
+            Principal::User { .. } => respond_json(
+                stream,
+                403,
+                "{\"error\":\"an account keeps its own layout\"}",
+            ),
         },
         // Who did what — for the desktop's owner only: an account reading
         // everyone's messages and keystrokes would undo the point of it.
@@ -1564,13 +2112,23 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
                     limit: req.query_get("limit").and_then(|v| v.parse().ok()),
                 };
                 match crate::audit::query(&ctx.env, &filter) {
-                    Ok(list) => respond_json(stream, 200, &serde_json::to_string(&list).unwrap_or_else(|_| "[]".into())),
+                    Ok(list) => respond_json(
+                        stream,
+                        200,
+                        &serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()),
+                    ),
                     Err(e) => respond_json(stream, 500, &err_json(&e)),
                 }
             }
-            Principal::User { .. } => respond_json(stream, 403, "{\"error\":\"the audit log is for the desktop's owner\"}"),
+            Principal::User { .. } => respond_json(
+                stream,
+                403,
+                "{\"error\":\"the audit log is for the desktop's owner\"}",
+            ),
         },
-        ("GET", ["settings"]) | ("POST", ["settings", "requests"]) | ("GET", ["settings", "requests", _])
+        ("GET", ["settings"])
+        | ("POST", ["settings", "requests"])
+        | ("GET", ["settings", "requests", _])
             if matches!(who, Principal::User { .. }) =>
         {
             respond_json(stream, 403, &err_json("settings are the desktop owner's"))
@@ -1590,18 +2148,30 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
             let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
             let beside = body["beside"].as_str().filter(|s| !s.is_empty());
             match edit_layout(ctx, who, |l| crate::screens::add_pane(l, id, &pane, beside)) {
-                Ok(pane) => respond_json(stream, 200, &serde_json::json!({ "pane": pane }).to_string()),
+                Ok(pane) => respond_json(
+                    stream,
+                    200,
+                    &serde_json::json!({ "pane": pane }).to_string(),
+                ),
                 Err(e) => respond_json(stream, 404, &err_json(&e)),
             }
         }
         // The desktop window's view only: a browser shows what its user picks.
         ("POST", ["screens", id, "show"]) => match (who, &ctx.on_show_screen) {
-            (Principal::User { .. }, _) => respond_json(stream, 403, &err_json("an account's Screens are shown by its own browser")),
+            (Principal::User { .. }, _) => respond_json(
+                stream,
+                403,
+                &err_json("an account's Screens are shown by its own browser"),
+            ),
             (_, None) => respond_json(stream, 409, &err_json("no desktop window to show it in")),
             (_, Some(show)) => {
                 let known = crate::web_accounts::read_desktop_layout(&ctx.env)
                     .and_then(|(_, j)| serde_json::from_str::<serde_json::Value>(&j).ok())
-                    .is_some_and(|l| l["groups"].as_array().is_some_and(|g| g.iter().any(|g| g["id"] == *id)));
+                    .is_some_and(|l| {
+                        l["groups"]
+                            .as_array()
+                            .is_some_and(|g| g.iter().any(|g| g["id"] == *id))
+                    });
                 if known {
                     show(id);
                     respond_json(stream, 200, "{\"ok\":true}");
@@ -1610,10 +2180,12 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
                 }
             }
         },
-        ("DELETE", ["screens", id]) => match edit_layout(ctx, who, |l| crate::screens::close_screen(l, id)) {
-            Ok(()) => respond_json(stream, 200, "{\"ok\":true}"),
-            Err(e) => respond_json(stream, 404, &err_json(&e)),
-        },
+        ("DELETE", ["screens", id]) => {
+            match edit_layout(ctx, who, |l| crate::screens::close_screen(l, id)) {
+                Ok(()) => respond_json(stream, 200, "{\"ok\":true}"),
+                Err(e) => respond_json(stream, 404, &err_json(&e)),
+            }
+        }
         ("GET", ["model-catalog"]) => {
             let st = crate::model_catalog::status(&ctx.env);
             respond_json(stream, 200, &serde_json::to_string(&st).unwrap_or_default());
@@ -1648,15 +2220,62 @@ fn v1(stream: &mut TcpStream, req: &Request, ctx: &Ctx, rest: &str, who: &Princi
         },
         ("PATCH", ["agent-config"]) => {
             if !body_only_sets_model(&req.body) {
-                return respond_json(stream, 403, &err_json("provider/model config is managed on the desktop"));
+                return respond_json(
+                    stream,
+                    403,
+                    &err_json("provider/model config is managed on the desktop"),
+                );
             }
             let patch: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
-            match crate::runtime::patch_agent_config(&ctx.env, patch) {
+            let result = crate::model_settings::ensure_model_allowed(
+                &ctx.env,
+                patch["model"].as_str().unwrap_or_default(),
+            )
+            .and_then(|()| {
+                crate::workflow_runtime::configuration_guard(&ctx.env, || {
+                    crate::runtime::patch_agent_config(&ctx.env, patch)
+                })
+            });
+            match result {
                 Ok(()) => respond_json(stream, 200, "{\"ok\":true}"),
                 Err(e) => respond_json(stream, 400, &err_json(&e)),
             }
         }
         _ => respond_json(stream, 404, "{\"error\":\"not found\"}"),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorkflowGatewayRequest {
+    operation: String,
+    workspace: Option<String>,
+    #[serde(default)]
+    input: serde_json::Value,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorkflowGatewayInput {
+    workspace: Option<String>,
+    #[serde(default)]
+    input: serde_json::Value,
+}
+
+fn respond_host_result<T: serde::Serialize>(stream: &mut TcpStream, result: Result<T, String>) {
+    match result {
+        Ok(value) => match serde_json::to_string(&value) {
+            Ok(body) => respond_json(stream, 200, &body),
+            Err(_) => respond_json(stream, 500, &err_json("Cannot encode host response")),
+        },
+        Err(error) => {
+            let status = if error.contains("changed") && error.contains("reload") {
+                409
+            } else {
+                400
+            };
+            respond_json(stream, status, &err_json(&error));
+        }
     }
 }
 
@@ -1674,7 +2293,8 @@ struct RunRecordRequest {
 }
 
 fn parse_run_record_request(body: &[u8]) -> Result<RunRecordRequest, String> {
-    let input: RunRecordRequest = serde_json::from_slice(body).map_err(|e| format!("bad run: {e}"))?;
+    let input: RunRecordRequest =
+        serde_json::from_slice(body).map_err(|e| format!("bad run: {e}"))?;
     if input.command.trim().is_empty() || input.session_id.trim().is_empty() {
         return Err("run needs a command and sessionId".into());
     }
@@ -1702,17 +2322,34 @@ fn record_run(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
         Err((status, e)) => return respond_json(stream, status, &err_json(&e)),
     };
     let env = crate::provenance::capture_env(
-        &root, ctx.env.version().to_string(), Some(&input.command), None,
+        &root,
+        ctx.env.version().to_string(),
+        Some(&input.command),
+        None,
     );
     // record_run_inner serializes itself (and provenance.jsonl) process-wide.
     match crate::runs::record_run_inner(
-        &root, &input.command, input.log.as_deref(),
-        Some(input.started_at), Some(input.ended_at), &input.status,
-        Some("local".into()), Some(input.session_id), input.model, Some(env),
+        &root,
+        &input.command,
+        input.log.as_deref(),
+        Some(input.started_at),
+        Some(input.ended_at),
+        &input.status,
+        Some("local".into()),
+        Some(input.session_id),
+        input.model,
+        Some(env),
     ) {
         Ok(record) => {
-            crate::git_snapshot::commit_best_effort(&root, &format!("Record run {}", record.run_id));
-            respond_json(stream, 200, &serde_json::to_string(&record).unwrap_or_default())
+            crate::git_snapshot::commit_best_effort(
+                &root,
+                &format!("Record run {}", record.run_id),
+            );
+            respond_json(
+                stream,
+                200,
+                &serde_json::to_string(&record).unwrap_or_default(),
+            )
         }
         Err(e) => respond_json(stream, 500, &err_json(&e)),
     }
@@ -1721,13 +2358,19 @@ fn record_run(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
 /// The folder a session works in, as the sidecar reports it, validated like a
 /// caller-supplied session directory. Err carries the HTTP status to answer.
 fn session_root(ctx: &Ctx, session_id: &str) -> Result<PathBuf, (u16, String)> {
-    let session = upstream_json(upstream_get(ctx, &format!("/api/session/{}", enc(session_id)), &[]))
-        .map_err(|_| (404, "session not found".to_string()))?;
+    let session = upstream_json(upstream_get(
+        ctx,
+        &format!("/api/session/{}", enc(session_id)),
+        &[],
+    ))
+    .map_err(|_| (404, "session not found".to_string()))?;
     let dir = session
         .pointer("/location/directory")
         .and_then(|v| v.as_str())
         .ok_or((502, "session has no directory".to_string()))?;
-    session_dir(ctx, dir).map(PathBuf::from).map_err(|e| (403, e))
+    session_dir(ctx, dir)
+        .map(PathBuf::from)
+        .map_err(|e| (403, e))
 }
 
 #[derive(serde::Deserialize)]
@@ -1746,7 +2389,10 @@ struct ProvenanceRecordRequest {
 fn parse_provenance_request(body: &[u8]) -> Result<ProvenanceRecordRequest, String> {
     let input: ProvenanceRecordRequest =
         serde_json::from_slice(body).map_err(|e| format!("bad provenance: {e}"))?;
-    if input.path.trim().is_empty() || input.tool.trim().is_empty() || input.session_id.trim().is_empty() {
+    if input.path.trim().is_empty()
+        || input.tool.trim().is_empty()
+        || input.session_id.trim().is_empty()
+    {
         return Err("provenance needs a path, tool and sessionId".into());
     }
     Ok(input)
@@ -1766,12 +2412,25 @@ fn record_provenance(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
     // An authored write, not a run — no command interpreter to introspect.
     let env = crate::provenance::capture_env(&root, ctx.env.version().to_string(), None, None);
     match crate::provenance::append_record(
-        &root, &input.path, &input.tool, Some(input.session_id), input.model,
-        input.content, input.diff, input.log, Some(env), None, input.call_id,
+        &root,
+        &input.path,
+        &input.tool,
+        Some(input.session_id),
+        input.model,
+        input.content,
+        input.diff,
+        input.log,
+        Some(env),
+        None,
+        input.call_id,
     ) {
         Ok(record) => {
             crate::git_snapshot::commit_best_effort(&root, &format!("Record {}", record.path));
-            respond_json(stream, 200, &serde_json::to_string(&record).unwrap_or_default())
+            respond_json(
+                stream,
+                200,
+                &serde_json::to_string(&record).unwrap_or_default(),
+            )
         }
         // Mostly a path outside the session folder — the caller's input.
         Err(e) => respond_json(stream, 400, &err_json(&e)),
@@ -1793,7 +2452,9 @@ fn session_dir(ctx: &Ctx, dir: &str) -> Result<String, String> {
     let base = crate::runtime::base_workspace_dir(&ctx.env)?
         .canonicalize()
         .map_err(|e| e.to_string())?;
-    let active = workspace_dir(&ctx.env).ok().and_then(|p| p.canonicalize().ok());
+    let active = workspace_dir(&ctx.env)
+        .ok()
+        .and_then(|p| p.canonicalize().ok());
     if canon.starts_with(&base)
         || active.as_ref() == Some(&canon)
         || crate::project::is_registered_project_path(&ctx.env, &canon)
@@ -1846,7 +2507,11 @@ fn serve_index(stream: &mut TcpStream, ctx: &Ctx) {
     match ctx.assets.get("index.html") {
         Some((bytes, _)) => {
             let html = String::from_utf8_lossy(&bytes);
-            let injected = html.replacen("<head>", "<head><script>window.__OS_WEB__=true;</script>", 1);
+            let injected = html.replacen(
+                "<head>",
+                "<head><script>window.__OS_WEB__=true;</script>",
+                1,
+            );
             respond(stream, 200, "text/html; charset=utf-8", injected.as_bytes());
         }
         None => respond(
@@ -1869,8 +2534,24 @@ fn looks_static(path: &str) -> bool {
     match last.rsplit_once('.') {
         Some((_, ext)) => matches!(
             ext,
-            "js" | "mjs" | "css" | "map" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp"
-                | "ico" | "woff" | "woff2" | "ttf" | "otf" | "json" | "wasm" | "txt" | "html"
+            "js" | "mjs"
+                | "css"
+                | "map"
+                | "svg"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "ico"
+                | "woff"
+                | "woff2"
+                | "ttf"
+                | "otf"
+                | "json"
+                | "wasm"
+                | "txt"
+                | "html"
         ),
         None => false,
     }
@@ -1905,9 +2586,14 @@ fn proxy_opencode(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
         Ok(m) => m,
         Err(_) => return respond_json(stream, 400, "{\"error\":\"bad method\"}"),
     };
-    let mut rb = shared_client().request(method, target).basic_auth("opencode", Some(pw));
+    let mut rb = shared_client()
+        .request(method, target)
+        .basic_auth("opencode", Some(pw));
     if !req.body.is_empty() {
-        let ct = req.header("content-type").unwrap_or("application/json").to_string();
+        let ct = req
+            .header("content-type")
+            .unwrap_or("application/json")
+            .to_string();
         rb = rb.header("Content-Type", ct).body(req.body.clone());
     }
     // Config/provider responses (reads AND the allowed model write): strip any
@@ -1917,7 +2603,12 @@ fn proxy_opencode(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
             Ok(r) => {
                 let status = r.status().as_u16();
                 let body = r.bytes().map(|b| b.to_vec()).unwrap_or_default();
-                respond(stream, status, "application/json; charset=utf-8", &redact_config(&body));
+                respond(
+                    stream,
+                    status,
+                    "application/json; charset=utf-8",
+                    &redact_config(&body),
+                );
             }
             Err(e) => respond_json(stream, 502, &err_json(&format!("upstream: {e}"))),
         }
@@ -1961,9 +2652,16 @@ fn desktop_only(method: &str, path: &str) -> Option<&'static str> {
 /// OpenCode reads that can carry API keys (provider settings, MCP
 /// environments) — redacted before they leave the machine.
 fn is_config_path(path: &str) -> bool {
-    ["/api/config", "/api/provider", "/api/model", "/api/integration", "/api/mcp", "/api/agent"]
-        .iter()
-        .any(|p| path == *p || path.starts_with(&format!("{p}/")))
+    [
+        "/api/config",
+        "/api/provider",
+        "/api/model",
+        "/api/integration",
+        "/api/mcp",
+        "/api/agent",
+    ]
+    .iter()
+    .any(|p| path == *p || path.starts_with(&format!("{p}/")))
 }
 
 /// True only for a JSON object body whose sole key is `model` — the one config
@@ -1981,10 +2679,21 @@ fn redact_secrets(v: &mut serde_json::Value) {
     match v {
         serde_json::Value::Object(map) => {
             for (k, val) in map.iter_mut() {
-                let norm: String = k.chars().filter(|c| c.is_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect();
-                if ["apikey", "secret", "token", "password", "authorization", "credential"]
-                    .iter()
-                    .any(|p| norm.contains(p))
+                let norm: String = k
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                if [
+                    "apikey",
+                    "secret",
+                    "token",
+                    "password",
+                    "authorization",
+                    "credential",
+                ]
+                .iter()
+                .any(|p| norm.contains(p))
                 {
                     *val = serde_json::Value::String("__redacted__".into());
                 } else {
@@ -2021,14 +2730,21 @@ fn fs_base(ctx: &Ctx, req: &Request) -> Result<PathBuf, String> {
     // Validate the scope even when an explicit directory is supplied, matching
     // structure saves and the desktop owner resolver. A dir never enables disk/home.
     if !matches!(root.as_deref(), None | Some("workspace") | Some("base")) {
-        return Err(format!("unknown root scope: {}", root.as_deref().unwrap_or_default()));
+        return Err(format!(
+            "unknown root scope: {}",
+            root.as_deref().unwrap_or_default()
+        ));
     }
     if let Some(dir) = req.query_get("dir").filter(|d| !d.is_empty()) {
         let base_root = crate::runtime::base_workspace_dir(&ctx.env)?
             .canonicalize()
             .map_err(|e| e.to_string())?;
-        let canon = PathBuf::from(&dir).canonicalize().map_err(|_| "dir not found".to_string())?;
-        let active = workspace_dir(&ctx.env).ok().and_then(|p| p.canonicalize().ok());
+        let canon = PathBuf::from(&dir)
+            .canonicalize()
+            .map_err(|_| "dir not found".to_string())?;
+        let active = workspace_dir(&ctx.env)
+            .ok()
+            .and_then(|p| p.canonicalize().ok());
         if canon.starts_with(&base_root)
             || active.as_ref() == Some(&canon)
             || crate::project::is_registered_project_path(&ctx.env, &canon)
@@ -2077,7 +2793,11 @@ fn fs_locate(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
     match fs_base(ctx, req) {
         Ok(base) => {
             let found = locate_under(&base, &rel);
-            respond_json(stream, 200, &serde_json::json!({ "path": found }).to_string());
+            respond_json(
+                stream,
+                200,
+                &serde_json::json!({ "path": found }).to_string(),
+            );
         }
         Err(e) => respond_json(stream, 400, &err_json(&e)),
     }
@@ -2108,7 +2828,11 @@ fn fs_upload(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
     match attach_dir(ctx, req)
         .and_then(|dir| crate::artifact_file::write_new_file(&dir, &name, &req.body))
     {
-        Ok(written) => respond_json(stream, 200, &serde_json::json!({ "name": written }).to_string()),
+        Ok(written) => respond_json(
+            stream,
+            200,
+            &serde_json::json!({ "name": written }).to_string(),
+        ),
         Err(e) => respond_json(stream, 400, &err_json(&e)),
     }
 }
@@ -2191,7 +2915,8 @@ fn login_route(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
         Err(LoginError::Locked(left)) => respond_json(
             stream,
             429,
-            &serde_json::json!({ "error": "locked", "retryAfter": left.as_secs().max(1) }).to_string(),
+            &serde_json::json!({ "error": "locked", "retryAfter": left.as_secs().max(1) })
+                .to_string(),
         ),
         Err(LoginError::Other(e)) => respond_json(stream, 500, &err_json(&e)),
     }
@@ -2204,7 +2929,9 @@ fn login_route(stream: &mut TcpStream, req: &Request, ctx: &Ctx) {
 fn valid_terminal_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 #[derive(serde::Deserialize)]
@@ -2235,9 +2962,20 @@ struct TerminalSize {
 /// the window's shells and the shells it opens belong to the desktop (they
 /// outlive a revoked token, which simply loses access). An account reaches
 /// only the shells it opened, and those die with its access.
-fn terminal_route(stream: &mut TcpStream, req: &Request, ctx: &Ctx, id: &str, rest: &[&str], who: &Principal) {
+fn terminal_route(
+    stream: &mut TcpStream,
+    req: &Request,
+    ctx: &Ctx,
+    id: &str,
+    rest: &[&str],
+    who: &Principal,
+) {
     let Some(terminals) = ctx.terminals() else {
-        return respond_json(stream, 403, "{\"error\":\"terminals are off on the desktop\"}");
+        return respond_json(
+            stream,
+            403,
+            "{\"error\":\"terminals are off on the desktop\"}",
+        );
     };
     if !valid_terminal_id(id) {
         return respond_json(stream, 400, "{\"error\":\"bad terminal id\"}");
@@ -2261,7 +2999,11 @@ fn terminal_route(stream: &mut TcpStream, req: &Request, ctx: &Ctx, id: &str, re
             match terminals.open(id, o.cwd.filter(|d| !d.trim().is_empty()), o.cols, o.rows) {
                 Ok(created) => {
                     if !owner {
-                        ctx.shared.remote_terminals.lock().unwrap().insert(id.to_string());
+                        ctx.shared
+                            .remote_terminals
+                            .lock()
+                            .unwrap()
+                            .insert(id.to_string());
                     }
                     respond_json(stream, 200, &format!("{{\"created\":{created}}}"))
                 }
@@ -2282,13 +3024,23 @@ fn terminal_route(stream: &mut TcpStream, req: &Request, ctx: &Ctx, id: &str, re
             _ => respond_json(stream, 400, "{\"error\":\"bad body\"}"),
         },
         ("POST", ["claim"]) => match serde_json::from_slice::<TerminalSize>(&req.body) {
-            Ok(TerminalSize { cols, rows, viewer: Some(v) }) if v.is_valid() => done(stream, terminals.claim(id, v, cols, rows)),
+            Ok(TerminalSize {
+                cols,
+                rows,
+                viewer: Some(v),
+            }) if v.is_valid() => done(stream, terminals.claim(id, v, cols, rows)),
             _ => respond_json(stream, 400, "{\"error\":\"bad body\"}"),
         },
-        ("POST", ["paste"]) => match save_paste(&req.query_get("name").unwrap_or_default(), &req.body) {
-            Ok(text) => respond_json(stream, 200, &serde_json::json!({ "text": text }).to_string()),
-            Err(e) => respond_json(stream, 400, &err_json(&e)),
-        },
+        ("POST", ["paste"]) => {
+            match save_paste(&req.query_get("name").unwrap_or_default(), &req.body) {
+                Ok(text) => respond_json(
+                    stream,
+                    200,
+                    &serde_json::json!({ "text": text }).to_string(),
+                ),
+                Err(e) => respond_json(stream, 400, &err_json(&e)),
+            }
+        }
         ("DELETE", []) => {
             ctx.shared.remote_terminals.lock().unwrap().remove(id);
             done(stream, terminals.close(id))
@@ -2315,14 +3067,18 @@ fn save_paste(name: &str, bytes: &[u8]) -> Result<String, String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("write failed: {e}"))?;
     let full = dir.join(file);
     std::fs::write(&full, bytes).map_err(|e| format!("write failed: {e}"))?;
-    Ok(format!("{} ", quote_path(&full.to_string_lossy(), cfg!(windows))))
+    Ok(format!(
+        "{} ",
+        quote_path(&full.to_string_lossy(), cfg!(windows))
+    ))
 }
 
 /// A path quoted for the shell it is pasted into, as the desktop's `quotePath`:
 /// as is when nothing in it would split or expand, else in single quotes (POSIX)
 /// or double quotes (Windows), which Claude Code and Codex also unwrap.
 fn quote_path(path: &str, windows: bool) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "_./@:-".contains(c) || (windows && c == '\\');
+    let plain =
+        |c: char| c.is_ascii_alphanumeric() || "_./@:-".contains(c) || (windows && c == '\\');
     if path.chars().all(plain) {
         path.to_string()
     } else if windows {
@@ -2337,8 +3093,16 @@ fn quote_path(path: &str, windows: bool) -> String {
 /// `w<browser>-<pane>` (see the web client's `shellOf`), so the pane is the
 /// part after the last dash. Only a RUNNING agent counts — one that has exited
 /// left a shell behind, and the shell is what is there now.
-fn terminal_agent(ctx: &Ctx, id: &str, who: &Principal) -> Option<(String, String, Option<String>)> {
-    let pane = if id.starts_with('w') { id.rsplit('-').next().unwrap_or(id) } else { id };
+fn terminal_agent(
+    ctx: &Ctx,
+    id: &str,
+    who: &Principal,
+) -> Option<(String, String, Option<String>)> {
+    let pane = if id.starts_with('w') {
+        id.rsplit('-').next().unwrap_or(id)
+    } else {
+        id
+    };
     let layout = match who {
         Principal::User { name, .. } => crate::web_accounts::read_layout(&ctx.env, name)?,
         Principal::Token => crate::web_accounts::read_desktop_layout(&ctx.env)?.1,
@@ -2350,7 +3114,10 @@ fn terminal_agent(ctx: &Ctx, id: &str, who: &Principal) -> Option<(String, Strin
         }
         n["children"].as_array()?.iter().find_map(|c| find(c, pane))
     }
-    let leaf = layout["groups"].as_array()?.iter().find_map(|g| find(&g["tree"], pane))?;
+    let leaf = layout["groups"]
+        .as_array()?
+        .iter()
+        .find_map(|g| find(&g["tree"], pane))?;
     let c = &leaf["content"];
     let agent = &c["agent"];
     if c["kind"] != "terminal" || agent["running"].as_bool() != Some(true) {
@@ -2380,10 +3147,15 @@ fn terminal_read(
     who: &Principal,
 ) {
     let num = |k: &str, default: usize, max: usize| {
-        req.query_get(k).and_then(|v| v.parse::<usize>().ok()).unwrap_or(default).clamp(1, max)
+        req.query_get(k)
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(default)
+            .clamp(1, max)
     };
     if let Some((agent, session, cwd)) = terminal_agent(ctx, id, who) {
-        if let Some(t) = home_dir().and_then(|h| crate::terminal_read::transcript(&h, &agent, &session, num("turns", 3, 50))) {
+        if let Some(t) = home_dir().and_then(|h| {
+            crate::terminal_read::transcript(&h, &agent, &session, num("turns", 3, 50))
+        }) {
             let payload = serde_json::json!({
                 "kind": "agent", "agent": t.agent, "session": session, "cwd": cwd,
                 "busy": t.busy, "entries": t.entries,
@@ -2406,7 +3178,11 @@ fn terminal_read(
     }
     let (rows, cols) = terminals.size(id).unwrap_or((24, 80));
     let text = crate::terminal_read::screen_text(&raw, num("lines", 40, 1000), rows, cols);
-    respond_json(stream, 200, &serde_json::json!({ "kind": "shell", "text": text }).to_string());
+    respond_json(
+        stream,
+        200,
+        &serde_json::json!({ "kind": "shell", "text": text }).to_string(),
+    );
 }
 
 /// A shell's output as server-sent events: `data:` carries a JSON string per
@@ -2537,7 +3313,11 @@ fn mux_frame(key: &str, field: &str, value: serde_json::Value) -> String {
 
 /// A tab's key for one of its subscriptions: short, and safe to echo back.
 fn valid_mux_key(key: &str) -> bool {
-    !key.is_empty() && key.len() <= 64 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// `GET /v1/mux`: the first frame names the stream (`{"mux": id}`), then every
@@ -2546,7 +3326,13 @@ fn valid_mux_key(key: &str) -> bool {
 fn mux_open(stream: &mut TcpStream, ctx: &Ctx) {
     let id = random_hex(16);
     let (tx, rx) = std::sync::mpsc::channel::<String>();
-    ctx.shared.muxes.lock().unwrap().insert(id.clone(), Mux { tx, subs: HashMap::new() });
+    ctx.shared.muxes.lock().unwrap().insert(
+        id.clone(),
+        Mux {
+            tx,
+            subs: HashMap::new(),
+        },
+    );
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
     let hello = format!("data: {}\n\n", serde_json::json!({ "mux": id }));
     if stream.write_all(head.as_bytes()).is_ok() && stream.write_all(hello.as_bytes()).is_ok() {
@@ -2606,7 +3392,13 @@ fn mux_change(stream: &mut TcpStream, req: &Request, ctx: &Ctx, id: &str, who: &
     let Ok(change) = serde_json::from_slice::<MuxChange>(&req.body) else {
         return respond_json(stream, 400, "{\"error\":\"bad body\"}");
     };
-    if !change.add.iter().map(|s| s.key.as_str()).chain(change.remove.iter().map(String::as_str)).all(valid_mux_key) {
+    if !change
+        .add
+        .iter()
+        .map(|s| s.key.as_str())
+        .chain(change.remove.iter().map(String::as_str))
+        .all(valid_mux_key)
+    {
         return respond_json(stream, 400, "{\"error\":\"bad key\"}");
     }
     let mut muxes = ctx.shared.muxes.lock().unwrap();
@@ -2643,7 +3435,8 @@ fn mux_change(stream: &mut TcpStream, req: &Request, ctx: &Ctx, id: &str, who: &
                     .and_then(|t| t.subscribe(&tid));
                 match rx {
                     Some(rx) => {
-                        let viewer = Some(viewer.unwrap_or_else(Viewer::unnamed)).filter(Viewer::is_valid);
+                        let viewer =
+                            Some(viewer.unwrap_or_else(Viewer::unnamed)).filter(Viewer::is_valid);
                         let control = ctx.terminals().and_then(|t| t.watch(&tid));
                         std::thread::spawn(move || {
                             mux_terminal(&ctx, &sub.key, rx, control, &tx, &stop);
@@ -2788,7 +3581,9 @@ fn endpoint(ctx: &Ctx) -> Option<(String, &'static str)> {
 }
 
 fn ws_dir(ctx: &Ctx) -> String {
-    workspace_dir(&ctx.env).map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+    workspace_dir(&ctx.env)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default()
 }
 
 /// Append a percent-encoded query string to a path (built by hand so it needs
@@ -2849,9 +3644,16 @@ const LOCATION: &str = "location%5Bdirectory%5D";
 fn upstream_json(resp: UpstreamResult) -> Result<serde_json::Value, (u16, String)> {
     let r = resp.map_err(|e| (502, format!("upstream: {e}")))?;
     let status = r.status().as_u16();
-    let body: serde_json::Value = r.bytes().ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let body: serde_json::Value = r
+        .bytes()
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
     if !(200..300).contains(&status) {
-        let reason = body["message"].as_str().or(body["error"].as_str()).unwrap_or("the runtime refused");
+        let reason = body["message"]
+            .as_str()
+            .or(body["error"].as_str())
+            .unwrap_or("the runtime refused");
         return Err((status, reason.to_string()));
     }
     Ok(v2::data(body))
@@ -2872,11 +3674,18 @@ fn history(ctx: &Ctx, id: &str) -> Result<Vec<serde_json::Value>, (u16, String)>
         if !(200..300).contains(&status) {
             return Err((status, "session not found".into()));
         }
-        let body: serde_json::Value = resp.bytes().ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let body: serde_json::Value = resp
+            .bytes()
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         let rows = body["data"].as_array().cloned().unwrap_or_default();
         let count = rows.len();
         wire.extend(rows);
-        cursor = body.pointer("/cursor/next").and_then(|c| c.as_str()).map(str::to_string);
+        cursor = body
+            .pointer("/cursor/next")
+            .and_then(|c| c.as_str())
+            .map(str::to_string);
         if count < 200 || cursor.is_none() {
             break;
         }
@@ -2886,13 +3695,22 @@ fn history(ctx: &Ctx, id: &str) -> Result<Vec<serde_json::Value>, (u16, String)>
 
 /// The open requests (permission asks or forms) of the folder `?dir=` names,
 /// else of the host's.
-fn open_requests(ctx: &Ctx, req: &Request, path: &str) -> Result<Vec<serde_json::Value>, (u16, String)> {
+fn open_requests(
+    ctx: &Ctx,
+    req: &Request,
+    path: &str,
+) -> Result<Vec<serde_json::Value>, (u16, String)> {
     let dir = req_dir(ctx, req).map_err(|e| (400, e))?;
     let list = upstream_json(upstream_get(ctx, path, &[(LOCATION, &dir)]))?;
     Ok(list.as_array().cloned().unwrap_or_default())
 }
 
-fn find_request(ctx: &Ctx, req: &Request, path: &str, id: &str) -> Result<serde_json::Value, (u16, String)> {
+fn find_request(
+    ctx: &Ctx,
+    req: &Request,
+    path: &str,
+    id: &str,
+) -> Result<serde_json::Value, (u16, String)> {
     open_requests(ctx, req, path)?
         .into_iter()
         .find(|r| r["id"] == id)
@@ -2953,8 +3771,8 @@ fn authed(req: &Request, token: &str) -> bool {
     false
 }
 
-/// Who a request is: the gateway token, or a signed-in web account (see
-/// `web_accounts`). Both carry the same rights; the account also has a layout.
+/// The desktop owner token or a signed-in web account. Owner-only routes deny
+/// accounts; each account also keeps its own layout.
 enum Principal {
     Token,
     User { name: String, session: String },
@@ -2978,14 +3796,18 @@ fn principal(req: &Request, ctx: &Ctx) -> Option<Principal> {
     presented.extend(req.query_get("token"));
     presented.extend(req.query_get("auth_token").and_then(|b| basic_password(&b)));
     presented.into_iter().find_map(|session| {
-        crate::web_accounts::session_user(&ctx.env, &session).map(|name| Principal::User { name, session })
+        crate::web_accounts::session_user(&ctx.env, &session)
+            .map(|name| Principal::User { name, session })
     })
 }
 
 /// The password half of a Basic credential `base64("opencode:<password>")`.
 fn basic_password(b64: &str) -> Option<String> {
     let raw = base64_decode(b64)?;
-    String::from_utf8(raw).ok()?.strip_prefix("opencode:").map(str::to_string)
+    String::from_utf8(raw)
+        .ok()?
+        .strip_prefix("opencode:")
+        .map(str::to_string)
 }
 
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
@@ -3027,8 +3849,16 @@ fn base64_encode(input: &[u8]) -> String {
         let b2 = *chunk.get(2).unwrap_or(&0);
         out.push(T[(b0 >> 2) as usize] as char);
         out.push(T[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        out.push(if chunk.len() > 1 { T[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { T[(b2 & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            T[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(b2 & 0x3f) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -3084,7 +3914,12 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8])
 }
 
 fn respond_json(stream: &mut TcpStream, status: u16, json: &str) {
-    respond(stream, status, "application/json; charset=utf-8", json.as_bytes());
+    respond(
+        stream,
+        status,
+        "application/json; charset=utf-8",
+        json.as_bytes(),
+    );
 }
 
 fn err_json(msg: &str) -> String {
@@ -3097,7 +3932,9 @@ fn enc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
@@ -3126,7 +3963,9 @@ fn percent_decode(s: &str) -> String {
                 i += 1;
             }
             b'%' => {
-                let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+                let hex = bytes
+                    .get(i + 1..i + 3)
+                    .and_then(|h| std::str::from_utf8(h).ok());
                 if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
                     out.push(v);
                     i += 3;
@@ -3250,7 +4089,9 @@ pub fn set_gateway_config(
         match guard.as_ref() {
             Some(r) if r.lan == run.lan && p.preferred_port.is_none_or(|want| r.port == want) => {
                 *r.shared.token.lock().unwrap() = run.token.clone();
-                r.shared.read_only.store(run.mode == "read-only", Ordering::Relaxed);
+                r.shared
+                    .read_only
+                    .store(run.mode == "read-only", Ordering::Relaxed);
                 r.shared.terminal.store(run.terminal, Ordering::Relaxed);
                 if !p.enabled || !run.terminal || run.mode == "read-only" {
                     close_remote_terminals(&r.shared, state.terminals.as_ref());
@@ -3294,13 +4135,19 @@ mod tests {
         let ok = parse_provenance_request(br#"{"path":"fig.svg","tool":"write","sessionId":"ses_1","callId":"call_1","content":"<svg/>"}"#).unwrap();
         assert_eq!(ok.call_id.as_deref(), Some("call_1"));
         assert!(parse_provenance_request(br#"{"path":"fig.svg","tool":"write"}"#).is_err());
-        assert!(parse_provenance_request(br#"{"path":" ","tool":"write","sessionId":"ses_1"}"#).is_err());
+        assert!(
+            parse_provenance_request(br#"{"path":" ","tool":"write","sessionId":"ses_1"}"#)
+                .is_err()
+        );
     }
 
     #[test]
     fn run_record_request_requires_a_session_and_bounded_execution() {
         assert!(parse_run_record_request(br#"{"command":"python3 analysis.py","sessionId":"ses_123","startedAt":100,"endedAt":200,"status":"ok"}"#).is_ok());
-        assert!(parse_run_record_request(br#"{"command":"python3 analysis.py","startedAt":100,"endedAt":200,"status":"ok"}"#).is_err());
+        assert!(parse_run_record_request(
+            br#"{"command":"python3 analysis.py","startedAt":100,"endedAt":200,"status":"ok"}"#
+        )
+        .is_err());
         assert!(parse_run_record_request(br#"{"command":"python3 analysis.py","sessionId":"ses_123","startedAt":200,"endedAt":100,"status":"ok"}"#).is_err());
         assert!(parse_run_record_request(br#"{"command":"python3 analysis.py","sessionId":"ses_123","startedAt":100,"endedAt":200,"status":"unknown"}"#).is_err());
     }
@@ -3327,7 +4174,10 @@ mod tests {
         let live = listener.local_addr().unwrap().port();
         let (env, dir) = env_with_recorded_port("live", Some(live));
 
-        assert!(record_belongs_to_a_live_other(&env, live + 1), "the recorded gateway answers");
+        assert!(
+            record_belongs_to_a_live_other(&env, live + 1),
+            "the recorded gateway answers"
+        );
         assert!(
             !record_belongs_to_a_live_other(&env, live),
             "our own port is not somebody else's"
@@ -3344,7 +4194,10 @@ mod tests {
         let (env, dir) = env_with_recorded_port("beside", Some(live));
 
         let state = GatewayState::default();
-        let persisted = Persisted { token: "t".into(), ..read_persisted(&env) };
+        let persisted = Persisted {
+            token: "t".into(),
+            ..read_persisted(&env)
+        };
         let ours = start_at(&env, &state, &persisted, None).expect("a second gateway binds");
         assert_ne!(ours, live);
         assert_eq!(
@@ -3367,11 +4220,22 @@ mod tests {
     fn the_only_gateway_on_the_machine_does_record_itself() {
         let (env, dir) = env_with_recorded_port("alone", None);
         let state = GatewayState::default();
-        let persisted = Persisted { token: "t".into(), ..read_persisted(&env) };
+        let persisted = Persisted {
+            token: "t".into(),
+            ..read_persisted(&env)
+        };
         let ours = start_at(&env, &state, &persisted, None).unwrap();
-        assert_eq!(read_persisted(&env).port, Some(ours), "a CLI has to be able to find it");
+        assert_eq!(
+            read_persisted(&env).port,
+            Some(ours),
+            "a CLI has to be able to find it"
+        );
         stop(&env, &state);
-        assert_eq!(read_persisted(&env).port, None, "and its own exit clears its own address");
+        assert_eq!(
+            read_persisted(&env).port,
+            None,
+            "and its own exit clears its own address"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3399,7 +4263,11 @@ mod tests {
     /// two tests in this binary run in parallel, and both reaching for the same
     /// hard-coded port would make one of them fail on every run.
     fn a_free_port() -> u16 {
-        std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port()
+        std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
     }
 
     #[test]
@@ -3415,15 +4283,29 @@ mod tests {
         write_persisted(&env, &p).unwrap();
 
         let state = GatewayState::default();
-        let p = Persisted { token: "t".into(), ..read_persisted(&env) };
+        let p = Persisted {
+            token: "t".into(),
+            ..read_persisted(&env)
+        };
         let bound = start_at(&env, &state, &p, p.preferred_port).expect("the pinned port is free");
         assert_eq!(bound, pin, "a pin is where the listener goes");
-        assert_eq!(read_persisted(&env).port, Some(pin), "and the CLI can still find it");
+        assert_eq!(
+            read_persisted(&env).port,
+            Some(pin),
+            "and the CLI can still find it"
+        );
 
         stop(&env, &state);
         let after = read_persisted(&env);
-        assert_eq!(after.port, None, "the address record dies with the listener");
-        assert_eq!(after.preferred_port, Some(pin), "the user's setting does not");
+        assert_eq!(
+            after.port, None,
+            "the address record dies with the listener"
+        );
+        assert_eq!(
+            after.preferred_port,
+            Some(pin),
+            "the user's setting does not"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3434,7 +4316,11 @@ mod tests {
         // turns "4098 when it is free" into "4098 or refuse to start" the moment
         // anything else takes the port.
         let (env, dir) = env_with_recorded_port("recorded", Some(4098));
-        assert_eq!(read_persisted(&env).preferred_port, None, "a record is not a request");
+        assert_eq!(
+            read_persisted(&env).preferred_port,
+            None,
+            "a record is not a request"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3447,10 +4333,16 @@ mod tests {
         let taken = occupied.local_addr().unwrap().port();
         let (env, dir) = env_with_recorded_port("taken", None);
         let state = GatewayState::default();
-        let p = Persisted { token: "t".into(), ..read_persisted(&env) };
+        let p = Persisted {
+            token: "t".into(),
+            ..read_persisted(&env)
+        };
 
         let err = start_at(&env, &state, &p, Some(taken)).expect_err("the port is in use");
-        assert!(err.contains(&taken.to_string()), "the error has to name the port: {err}");
+        assert!(
+            err.contains(&taken.to_string()),
+            "the error has to name the port: {err}"
+        );
         drop(occupied);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -3471,14 +4363,23 @@ mod tests {
 
     #[test]
     fn query_get_decodes() {
-        assert_eq!(query_get("path=a%2Fb&root=base", "path").as_deref(), Some("a/b"));
-        assert_eq!(query_get("path=a%2Fb&root=base", "root").as_deref(), Some("base"));
+        assert_eq!(
+            query_get("path=a%2Fb&root=base", "path").as_deref(),
+            Some("a/b")
+        );
+        assert_eq!(
+            query_get("path=a%2Fb&root=base", "root").as_deref(),
+            Some("base")
+        );
         assert_eq!(query_get("path=x", "missing"), None);
     }
 
     #[test]
     fn json_str_field_reads_top_level() {
-        assert_eq!(json_str_field(br#"{"text":"hi","n":1}"#, "text").as_deref(), Some("hi"));
+        assert_eq!(
+            json_str_field(br#"{"text":"hi","n":1}"#, "text").as_deref(),
+            Some("hi")
+        );
         assert_eq!(json_str_field(br#"{"text":"hi"}"#, "reply"), None);
         assert_eq!(json_str_field(b"not json", "text"), None);
     }
@@ -3503,7 +4404,9 @@ mod tests {
         // gets served and EventSource/JSON break).
         assert!(!looks_static("/api/event"));
         assert!(!looks_static("/api/session"));
-        assert!(!looks_static("/api/session/ses_07d47c275ffe6PKKbIF2DpjEhp/message"));
+        assert!(!looks_static(
+            "/api/session/ses_07d47c275ffe6PKKbIF2DpjEhp/message"
+        ));
         assert!(!looks_static("/api/permission/request"));
         // SPA routes → extensionless, also not assets.
         assert!(!looks_static("/settings"));
@@ -3512,7 +4415,16 @@ mod tests {
 
     #[test]
     fn config_paths_recognized() {
-        for p in ["/api/config", "/api/provider", "/api/provider/anthropic", "/api/model", "/api/model/default", "/api/integration", "/api/mcp", "/api/agent"] {
+        for p in [
+            "/api/config",
+            "/api/provider",
+            "/api/provider/anthropic",
+            "/api/model",
+            "/api/model/default",
+            "/api/integration",
+            "/api/mcp",
+            "/api/agent",
+        ] {
             assert!(is_config_path(p), "{p}");
         }
         assert!(!is_config_path("/api/session"));
@@ -3530,23 +4442,54 @@ mod tests {
         };
         let seen = |r: Request| audit_call(&r).map(|c| (c.action, c.target, c.detail));
         assert_eq!(
-            seen(req("POST", "/api/session/ses_1/prompt", r#"{"text":"hello"}"#)),
-            Some(("session.prompt".into(), Some("ses_1".into()), Some("hello".into())))
+            seen(req(
+                "POST",
+                "/api/session/ses_1/prompt",
+                r#"{"text":"hello"}"#
+            )),
+            Some((
+                "session.prompt".into(),
+                Some("ses_1".into()),
+                Some("hello".into())
+            ))
         );
         assert_eq!(
-            seen(req("POST", "/api/session", r#"{"title":"T","location":{"directory":"/w"}}"#)),
+            seen(req(
+                "POST",
+                "/api/session",
+                r#"{"title":"T","location":{"directory":"/w"}}"#
+            )),
             Some(("session.create".into(), Some("/w".into()), Some("T".into())))
         );
         assert_eq!(
-            seen(req("POST", "/api/session/ses_1/permission/per_2/reply", r#"{"decision":"once"}"#)),
-            Some(("permission.reply".into(), Some("per_2".into()), Some("once".into())))
+            seen(req(
+                "POST",
+                "/api/session/ses_1/permission/per_2/reply",
+                r#"{"decision":"once"}"#
+            )),
+            Some((
+                "permission.reply".into(),
+                Some("per_2".into()),
+                Some("once".into())
+            ))
         );
         assert_eq!(
-            seen(req("POST", "/api/session/ses_1/command", r#"{"name":"goal","text":"ship it"}"#)).map(|c| c.2),
+            seen(req(
+                "POST",
+                "/api/session/ses_1/command",
+                r#"{"name":"goal","text":"ship it"}"#
+            ))
+            .map(|c| c.2),
             Some(Some("/goal ship it".into()))
         );
-        assert_eq!(seen(req("POST", "/api/session/ses_1/interrupt", "")).map(|c| c.0), Some("session.abort".into()));
-        assert_eq!(seen(req("DELETE", "/api/session/ses_1/form/frm_1", "")).map(|c| c.0), Some("question.reject".into()));
+        assert_eq!(
+            seen(req("POST", "/api/session/ses_1/interrupt", "")).map(|c| c.0),
+            Some("session.abort".into())
+        );
+        assert_eq!(
+            seen(req("DELETE", "/api/session/ses_1/form/frm_1", "")).map(|c| c.0),
+            Some("question.reject".into())
+        );
         // Reads and the runtime's other routes are not actions.
         assert!(seen(req("GET", "/api/session/ses_1", "")).is_none());
         assert!(seen(req("POST", "/api/rpc/opencode.goal/get", "{}")).is_none());
@@ -3597,7 +4540,9 @@ mod tests {
     fn only_model_writes_allowed() {
         assert!(body_only_sets_model(br#"{"model":"anthropic/claude"}"#));
         assert!(!body_only_sets_model(br#"{"model":"x","provider":{}}"#));
-        assert!(!body_only_sets_model(br#"{"provider":{"anthropic":{"apiKey":"sk"}}}"#));
+        assert!(!body_only_sets_model(
+            br#"{"provider":{"anthropic":{"apiKey":"sk"}}}"#
+        ));
         assert!(!body_only_sets_model(b"{}"));
         assert!(!body_only_sets_model(b"not json"));
     }
@@ -3608,8 +4553,14 @@ mod tests {
         let out = redact_config(input);
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["model"], "anthropic/claude");
-        assert_eq!(v["provider"]["anthropic"]["options"]["baseURL"], "https://x");
-        assert_eq!(v["provider"]["anthropic"]["options"]["apiKey"], "__redacted__");
+        assert_eq!(
+            v["provider"]["anthropic"]["options"]["baseURL"],
+            "https://x"
+        );
+        assert_eq!(
+            v["provider"]["anthropic"]["options"]["apiKey"],
+            "__redacted__"
+        );
         assert_eq!(v["accessToken"], "__redacted__");
         assert_eq!(v["nested"][0]["clientSecret"], "__redacted__");
         // Unparseable input must not leak.
@@ -3659,7 +4610,10 @@ mod tests {
 
         let sep = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let body_len = buf.len() - (sep + 4);
-        assert_eq!(body_len, expected, "body truncated: got {body_len} of {expected}");
+        assert_eq!(
+            body_len, expected,
+            "body truncated: got {body_len} of {expected}"
+        );
     }
 
     /// `osd settings`: the window answers a read; a change is asked of the
@@ -3675,7 +4629,12 @@ mod tests {
                 heard.lock().unwrap().push(ev.clone());
                 if ev["kind"] == "read" {
                     let id = ev["id"].as_str().unwrap().to_string();
-                    std::thread::spawn(move || crate::settings_requests::answer(&id, serde_json::json!({ "settings": [{ "key": "remote.terminal", "value": false }] })));
+                    std::thread::spawn(move || {
+                        crate::settings_requests::answer(
+                            &id,
+                            serde_json::json!({ "settings": [{ "key": "remote.terminal", "value": false }] }),
+                        )
+                    });
                 }
             })
         };
@@ -3687,25 +4646,79 @@ mod tests {
         assert_eq!(code, 200, "{body}");
         assert!(body.contains("remote.terminal"));
 
-        assert_eq!(call(port, "POST", "/v1/settings/requests", r#"{"changes":{},"reason":"x"}"#).0, 400);
-        assert_eq!(call(port, "POST", "/v1/settings/requests", r#"{"changes":{"remote.terminal":"on"}}"#).0, 400, "a reason is required");
-        let (code, body) = call(port, "POST", "/v1/settings/requests", r#"{"changes":{"remote.terminal":"on"},"reason":"to run Claude Code"}"#);
+        assert_eq!(
+            call(
+                port,
+                "POST",
+                "/v1/settings/requests",
+                r#"{"changes":{},"reason":"x"}"#
+            )
+            .0,
+            400
+        );
+        assert_eq!(
+            call(
+                port,
+                "POST",
+                "/v1/settings/requests",
+                r#"{"changes":{"remote.terminal":"on"}}"#
+            )
+            .0,
+            400,
+            "a reason is required"
+        );
+        let (code, body) = call(
+            port,
+            "POST",
+            "/v1/settings/requests",
+            r#"{"changes":{"remote.terminal":"on"},"reason":"to run Claude Code"}"#,
+        );
         assert_eq!(code, 200);
-        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+        let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let ev = heard.lock().unwrap().last().cloned().unwrap();
-        assert_eq!((ev["kind"].as_str(), ev["reason"].as_str()), (Some("change"), Some("to run Claude Code")));
-        assert!(call(port, "GET", &format!("/v1/settings/requests/{id}"), "").1.contains("pending"));
-        assert!(settings_answer(&env, &id, serde_json::json!({ "status": "approved", "applied": ["remote.terminal"] })));
-        assert!(call(port, "GET", &format!("/v1/settings/requests/{id}"), "").1.contains("approved"));
+        assert_eq!(
+            (ev["kind"].as_str(), ev["reason"].as_str()),
+            (Some("change"), Some("to run Claude Code"))
+        );
+        assert!(
+            call(port, "GET", &format!("/v1/settings/requests/{id}"), "")
+                .1
+                .contains("pending")
+        );
+        assert!(settings_answer(
+            &env,
+            &id,
+            serde_json::json!({ "status": "approved", "applied": ["remote.terminal"] })
+        ));
+        assert!(
+            call(port, "GET", &format!("/v1/settings/requests/{id}"), "")
+                .1
+                .contains("approved")
+        );
         let audit = crate::audit::query(&env, &crate::audit::Filter::default()).unwrap();
         let actions: Vec<_> = audit.iter().map(|e| e.action.as_str()).collect();
-        assert!(actions.contains(&"settings.request") && actions.contains(&"settings.approved"), "{actions:?}");
+        assert!(
+            actions.contains(&"settings.request") && actions.contains(&"settings.approved"),
+            "{actions:?}"
+        );
         stop(&env, &state);
 
         let headless = GatewayState::default();
         let port = start_at(&env, &headless, &effective(&p), None).unwrap();
         assert_eq!(call(port, "GET", "/v1/settings", "").0, 409);
-        assert_eq!(call(port, "POST", "/v1/settings/requests", r#"{"changes":{"a":"1"},"reason":"x"}"#).0, 409);
+        assert_eq!(
+            call(
+                port,
+                "POST",
+                "/v1/settings/requests",
+                r#"{"changes":{"a":"1"},"reason":"x"}"#
+            )
+            .0,
+            409
+        );
         stop(&env, &headless);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3724,14 +4737,31 @@ mod tests {
         let state = GatewayState::default();
         autostart(&env, &state);
         let s = status_of(&env, &state);
-        assert!(s.running && !s.enabled && !s.token.is_empty(), "started, with a token minted");
-        assert!(!state.running.lock().unwrap().as_ref().unwrap().lan, "loopback only although LAN is on record");
-        assert!(!state.running.lock().unwrap().as_ref().unwrap().shared.read_only.load(Ordering::Relaxed));
+        assert!(
+            s.running && !s.enabled && !s.token.is_empty(),
+            "started, with a token minted"
+        );
+        assert!(
+            !state.running.lock().unwrap().as_ref().unwrap().lan,
+            "loopback only although LAN is on record"
+        );
+        assert!(!state
+            .running
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .shared
+            .read_only
+            .load(Ordering::Relaxed));
         set_gateway_config(&env, &state, true, true, "full".into(), None, false).unwrap();
         assert!(state.running.lock().unwrap().as_ref().unwrap().lan);
         set_gateway_config(&env, &state, false, true, "full".into(), None, false).unwrap();
         let r = state.running.lock().unwrap();
-        assert!(r.as_ref().is_some_and(|r| !r.lan), "off: back to loopback, still up");
+        assert!(
+            r.as_ref().is_some_and(|r| !r.lan),
+            "off: back to loopback, still up"
+        );
         drop(r);
         stop(&env, &state);
         let _ = std::fs::remove_dir_all(dir);
@@ -3751,20 +4781,63 @@ mod tests {
         write_persisted(&env, &p).unwrap();
         let port = start_at(&env, &state, &p, None).unwrap();
         set_gateway_config(&env, &state, true, false, "full".into(), None, true).unwrap();
-        assert_eq!(call(port, "POST", "/v1/terminals/t1", r#"{"cwd":null,"cols":80,"rows":24}"#).0, 200);
+        assert_eq!(
+            call(
+                port,
+                "POST",
+                "/v1/terminals/t1",
+                r#"{"cwd":null,"cols":80,"rows":24}"#
+            )
+            .0,
+            200
+        );
         let from = |origin: &str| format!("Bearer t\r\nX-OSD-Origin-Session: {origin}");
         let a = from("ses_a");
         let enter = r#"{"data":"ls\r"}"#;
         for _ in 0..AGENT_SEND_LIMIT {
-            assert_eq!(call_as(port, "POST", "/v1/terminals/t1/input", Some(&a), enter).0, 200);
+            assert_eq!(
+                call_as(port, "POST", "/v1/terminals/t1/input", Some(&a), enter).0,
+                200
+            );
         }
-        assert_eq!(call_as(port, "POST", "/v1/terminals/t1/input", Some(&a), r#"{"data":"ls"}"#).0, 200, "no Enter");
+        assert_eq!(
+            call_as(
+                port,
+                "POST",
+                "/v1/terminals/t1/input",
+                Some(&a),
+                r#"{"data":"ls"}"#
+            )
+            .0,
+            200,
+            "no Enter"
+        );
         let (status, body) = call_as(port, "POST", "/v1/terminals/t1/input", Some(&a), enter);
         assert_eq!(status, 429);
         assert!(body.contains("ask the user"), "{body}");
         // A prompt to a session counts the same way.
-        assert_eq!(call_as(port, "POST", "/v1/sessions/ses_x/prompt", Some(&a), r#"{"text":"hi"}"#).0, 429);
-        assert_eq!(call_as(port, "POST", "/v1/terminals/t1/input", Some(&from("ses_b")), enter).0, 200);
+        assert_eq!(
+            call_as(
+                port,
+                "POST",
+                "/v1/sessions/ses_x/prompt",
+                Some(&a),
+                r#"{"text":"hi"}"#
+            )
+            .0,
+            429
+        );
+        assert_eq!(
+            call_as(
+                port,
+                "POST",
+                "/v1/terminals/t1/input",
+                Some(&from("ses_b")),
+                enter
+            )
+            .0,
+            200
+        );
         assert_eq!(call(port, "POST", "/v1/terminals/t1/input", enter).0, 200);
         stop(&env, &state);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -3785,25 +4858,78 @@ mod tests {
         let port = start_at(&env, &state, &p, None).unwrap();
         set_gateway_config(&env, &state, true, false, "full".into(), None, true).unwrap();
 
-        assert_eq!(call_as(port, "POST", "/v1/login", None, r#"{"name":"hana","password":"wrong one here"}"#).0, 401);
-        let (_, login) = call_as(port, "POST", "/v1/login", None, r#"{"name":"hana","password":"a long password"}"#);
-        let hana = format!("Bearer {}", serde_json::from_str::<serde_json::Value>(&login).unwrap()["token"].as_str().unwrap());
+        assert_eq!(
+            call_as(
+                port,
+                "POST",
+                "/v1/login",
+                None,
+                r#"{"name":"hana","password":"wrong one here"}"#
+            )
+            .0,
+            401
+        );
+        let (_, login) = call_as(
+            port,
+            "POST",
+            "/v1/login",
+            None,
+            r#"{"name":"hana","password":"a long password"}"#,
+        );
+        let hana = format!(
+            "Bearer {}",
+            serde_json::from_str::<serde_json::Value>(&login).unwrap()["token"]
+                .as_str()
+                .unwrap()
+        );
 
-        assert_eq!(call(port, "POST", "/v1/terminals/t1", r#"{"cwd":null,"cols":80,"rows":24}"#).0, 200);
+        assert_eq!(
+            call(
+                port,
+                "POST",
+                "/v1/terminals/t1",
+                r#"{"cwd":null,"cols":80,"rows":24}"#
+            )
+            .0,
+            200
+        );
         for key in ["l", "x", "\\u007f", "s", "\\r"] {
-            assert_eq!(call(port, "POST", "/v1/terminals/t1/input", &format!(r#"{{"data":"{key}"}}"#)).0, 200);
+            assert_eq!(
+                call(
+                    port,
+                    "POST",
+                    "/v1/terminals/t1/input",
+                    &format!(r#"{{"data":"{key}"}}"#)
+                )
+                .0,
+                200
+            );
         }
-        call(port, "POST", "/v1/terminals/t1/resize", r#"{"cols":100,"rows":30}"#);
+        call(
+            port,
+            "POST",
+            "/v1/terminals/t1/resize",
+            r#"{"cols":100,"rows":30}"#,
+        );
         // An agent's message, through /v1; the runtime is not running here, so it fails — and that is recorded too.
         let agent = "Bearer t\r\nX-OSD-Origin-Session: ses_b";
-        call_as(port, "POST", "/v1/sessions/ses_a/prompt", Some(agent), r#"{"text":"what is the batch code?"}"#);
+        call_as(
+            port,
+            "POST",
+            "/v1/sessions/ses_a/prompt",
+            Some(agent),
+            r#"{"text":"what is the batch code?"}"#,
+        );
 
         assert_eq!(call_as(port, "GET", "/v1/audit", Some(&hana), "").0, 403);
         let (status, body) = call(port, "GET", "/v1/audit", "");
         assert_eq!(status, 200, "{body}");
         let log: Vec<crate::audit::Entry> = serde_json::from_str(&body).unwrap();
-        let seen: Vec<(&str, &str, Option<&str>)> =
-            log.iter().rev().map(|e| (e.actor.as_str(), e.action.as_str(), e.detail.as_deref())).collect();
+        let seen: Vec<(&str, &str, Option<&str>)> = log
+            .iter()
+            .rev()
+            .map(|e| (e.actor.as_str(), e.action.as_str(), e.detail.as_deref()))
+            .collect();
         assert_eq!(
             seen,
             vec![
@@ -3818,9 +4944,17 @@ mod tests {
         assert_eq!(log[0].target.as_deref(), Some("ses_a"));
         assert_eq!(log[4].status, 401, "the failed sign-in");
         let raw = std::fs::read_to_string(crate::audit::utc_month_file_for_tests(&env)).unwrap();
-        assert!(!raw.contains("long password") && !raw.contains("wrong one"), "{raw}");
+        assert!(
+            !raw.contains("long password") && !raw.contains("wrong one"),
+            "{raw}"
+        );
         let one = call(port, "GET", "/v1/audit?action=terminal&limit=5", "").1;
-        assert_eq!(serde_json::from_str::<Vec<crate::audit::Entry>>(&one).unwrap().len(), 2);
+        assert_eq!(
+            serde_json::from_str::<Vec<crate::audit::Entry>>(&one)
+                .unwrap()
+                .len(),
+            2
+        );
         stop(&env, &state);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -3834,7 +4968,10 @@ mod tests {
         crate::web_accounts::set_password(&env, "ines", "a long password").unwrap();
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let sink = seen.clone();
-        let state = GatewayState::default().with_desktop_layout_listener(Arc::new(move |j: &str| sink.lock().unwrap().push(j.to_string())));
+        let state =
+            GatewayState::default().with_desktop_layout_listener(Arc::new(move |j: &str| {
+                sink.lock().unwrap().push(j.to_string())
+            }));
         let mut p = read_persisted(&env);
         p.enabled = true;
         write_persisted(&env, &p).unwrap();
@@ -3842,36 +4979,91 @@ mod tests {
         let mine = r#"{"activeGroupId":"g1","groups":[{"id":"g1","name":"","tree":{"kind":"leaf","id":"p1","sessionId":"ses_a"},"focusedLeafId":"p1","zoomedLeafId":null}]}"#;
         crate::web_accounts::write_desktop_layout(&env, mine).unwrap();
 
-        let (status, body) = call(port, "POST", "/v1/screens", r#"{"name":"Six","panes":[{"session":"s1"},{"terminal":{"cwd":"/repo"}}]}"#);
+        let (status, body) = call(
+            port,
+            "POST",
+            "/v1/screens",
+            r#"{"name":"Six","panes":[{"session":"s1"},{"terminal":{"cwd":"/repo"}}]}"#,
+        );
         assert_eq!(status, 200, "{body}");
         let made: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!((made["id"].as_str(), made["panes"].as_array().unwrap().len()), (Some("g2"), 2));
-        let layout = |env: &Env| serde_json::from_str::<serde_json::Value>(&crate::web_accounts::read_desktop_layout(env).unwrap().1).unwrap();
+        assert_eq!(
+            (made["id"].as_str(), made["panes"].as_array().unwrap().len()),
+            (Some("g2"), 2)
+        );
+        let layout = |env: &Env| {
+            serde_json::from_str::<serde_json::Value>(
+                &crate::web_accounts::read_desktop_layout(env).unwrap().1,
+            )
+            .unwrap()
+        };
         let l = layout(&env);
-        assert_eq!(l["groups"][0]["tree"]["sessionId"], "ses_a", "the window's Screen is untouched");
+        assert_eq!(
+            l["groups"][0]["tree"]["sessionId"], "ses_a",
+            "the window's Screen is untouched"
+        );
         assert_eq!(l["groups"][1]["name"], "Six");
         assert_eq!(seen.lock().unwrap().len(), 1, "the window hears of it");
 
-        assert_eq!(call(port, "POST", "/v1/screens/g2/panes", r#"{"session":"s2"}"#).0, 200);
-        assert_eq!(call(port, "POST", "/v1/screens/g9/panes", r#"{"session":"s2"}"#).0, 404);
-        assert_eq!(call(port, "POST", "/v1/screens/g2/panes", r#"{"nothing":1}"#).0, 400);
+        assert_eq!(
+            call(port, "POST", "/v1/screens/g2/panes", r#"{"session":"s2"}"#).0,
+            200
+        );
+        assert_eq!(
+            call(port, "POST", "/v1/screens/g9/panes", r#"{"session":"s2"}"#).0,
+            404
+        );
+        assert_eq!(
+            call(port, "POST", "/v1/screens/g2/panes", r#"{"nothing":1}"#).0,
+            400
+        );
         assert_eq!(call(port, "DELETE", "/v1/screens/g2", "").0, 200);
         assert_eq!(layout(&env)["groups"].as_array().unwrap().len(), 1);
 
         // An account edits its own Screens, never the window's.
-        let (_, login) = call_as(port, "POST", "/v1/login", None, r#"{"name":"ines","password":"a long password"}"#);
-        let ines = format!("Bearer {}", serde_json::from_str::<serde_json::Value>(&login).unwrap()["token"].as_str().unwrap());
-        assert_eq!(call_as(port, "POST", "/v1/screens", Some(&ines), r#"{"panes":[{"session":"s3"}]}"#).0, 200);
+        let (_, login) = call_as(
+            port,
+            "POST",
+            "/v1/login",
+            None,
+            r#"{"name":"ines","password":"a long password"}"#,
+        );
+        let ines = format!(
+            "Bearer {}",
+            serde_json::from_str::<serde_json::Value>(&login).unwrap()["token"]
+                .as_str()
+                .unwrap()
+        );
+        assert_eq!(
+            call_as(
+                port,
+                "POST",
+                "/v1/screens",
+                Some(&ines),
+                r#"{"panes":[{"session":"s3"}]}"#
+            )
+            .0,
+            200
+        );
         assert_eq!(layout(&env)["groups"].as_array().unwrap().len(), 1);
-        let own: serde_json::Value = serde_json::from_str(&crate::web_accounts::read_layout(&env, "ines").unwrap()).unwrap();
+        let own: serde_json::Value =
+            serde_json::from_str(&crate::web_accounts::read_layout(&env, "ines").unwrap()).unwrap();
         assert_eq!(own["groups"][0]["tree"]["sessionId"], "s3");
 
         // A script overwriting the window's layout whole is on the record; a browser saving it is not.
         call(port, "PUT", "/v1/layout/desktop", mine);
         let browser = "Bearer t\r\nUser-Agent: Mozilla/5.0";
         call_as(port, "PUT", "/v1/layout/desktop", Some(browser), mine);
-        let actions: Vec<String> = crate::audit::query(&env, &crate::audit::Filter::default()).unwrap().into_iter().map(|e| e.action).collect();
-        assert_eq!(actions.iter().filter(|a| *a == "layout.replace").count(), 1, "{actions:?}");
+        let actions: Vec<String> = crate::audit::query(&env, &crate::audit::Filter::default())
+            .unwrap()
+            .into_iter()
+            .map(|e| e.action)
+            .collect();
+        assert_eq!(
+            actions.iter().filter(|a| *a == "layout.replace").count(),
+            1,
+            "{actions:?}"
+        );
         for a in ["screen.new", "screen.add", "screen.close"] {
             assert!(actions.iter().any(|x| x == a), "{a} in {actions:?}");
         }
@@ -3888,7 +5080,9 @@ mod tests {
         crate::web_accounts::set_password(&env, "jon", "a long password").unwrap();
         let shown: Arc<Mutex<Vec<String>>> = Arc::default();
         let sink = shown.clone();
-        let state = GatewayState::default().with_show_screen_listener(Arc::new(move |id: &str| sink.lock().unwrap().push(id.to_string())));
+        let state = GatewayState::default().with_show_screen_listener(Arc::new(move |id: &str| {
+            sink.lock().unwrap().push(id.to_string())
+        }));
         let mut p = read_persisted(&env);
         p.enabled = true;
         write_persisted(&env, &p).unwrap();
@@ -3897,17 +5091,47 @@ mod tests {
 
         assert_eq!(call(port, "POST", "/v1/screens/g1/show", "{}").0, 200);
         assert_eq!(call(port, "POST", "/v1/screens/g9/show", "{}").0, 404);
-        let (_, login) = call_as(port, "POST", "/v1/login", None, r#"{"name":"jon","password":"a long password"}"#);
-        let jon = format!("Bearer {}", serde_json::from_str::<serde_json::Value>(&login).unwrap()["token"].as_str().unwrap());
-        assert_eq!(call_as(port, "POST", "/v1/screens/g1/show", Some(&jon), "{}").0, 403);
+        let (_, login) = call_as(
+            port,
+            "POST",
+            "/v1/login",
+            None,
+            r#"{"name":"jon","password":"a long password"}"#,
+        );
+        let jon = format!(
+            "Bearer {}",
+            serde_json::from_str::<serde_json::Value>(&login).unwrap()["token"]
+                .as_str()
+                .unwrap()
+        );
+        assert_eq!(
+            call_as(port, "POST", "/v1/screens/g1/show", Some(&jon), "{}").0,
+            403
+        );
         assert_eq!(*shown.lock().unwrap(), vec!["g1".to_string()]);
 
         let outside = enc(&std::env::temp_dir().to_string_lossy());
-        assert_eq!(call(port, "GET", &format!("/v1/questions?dir={outside}"), "").0, 400);
-        assert_eq!(call(port, "POST", &format!("/v1/permissions/r1/reply?dir={outside}"), r#"{"reply":"once"}"#).0, 400);
+        assert_eq!(
+            call(port, "GET", &format!("/v1/questions?dir={outside}"), "").0,
+            400
+        );
+        assert_eq!(
+            call(
+                port,
+                "POST",
+                &format!("/v1/permissions/r1/reply?dir={outside}"),
+                r#"{"reply":"once"}"#
+            )
+            .0,
+            400
+        );
         assert_eq!(call(port, "PATCH", "/v1/sessions/ses_x", "{}").0, 400);
         assert_eq!(call(port, "GET", "/v1/sessions/find?q=", "").0, 400);
-        assert_eq!(call(port, "GET", "/v1/sessions/find?q=anything", "").1, "[]", "no runtime database yet: nothing found");
+        assert_eq!(
+            call(port, "GET", "/v1/sessions/find?q=anything", "").1,
+            "[]",
+            "no runtime database yet: nothing found"
+        );
         stop(&env, &state);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -3927,18 +5151,37 @@ mod tests {
             .to_string()
         };
         crate::web_accounts::write_desktop_layout(&ctx.env, &layout("p9", true)).unwrap();
-        let want = Some(("claude".to_string(), "abc-1".to_string(), Some("/repo".to_string())));
+        let want = Some((
+            "claude".to_string(),
+            "abc-1".to_string(),
+            Some("/repo".to_string()),
+        ));
         assert_eq!(terminal_agent(&ctx, "p9", &Principal::Token), want);
-        assert_eq!(terminal_agent(&ctx, "p1", &Principal::Token), None, "a conversation pane");
+        assert_eq!(
+            terminal_agent(&ctx, "p1", &Principal::Token),
+            None,
+            "a conversation pane"
+        );
 
         crate::web_accounts::set_password(&ctx.env, "gus", "a long password").unwrap();
         crate::web_accounts::write_layout(&ctx.env, "gus", &layout("p4", true)).unwrap();
-        let gus = Principal::User { name: "gus".into(), session: String::new() };
+        let gus = Principal::User {
+            name: "gus".into(),
+            session: String::new(),
+        };
         assert_eq!(terminal_agent(&ctx, "wk3j9x2m1q8z0-p4", &gus), want);
-        assert_eq!(terminal_agent(&ctx, "p9", &gus), None, "not the window's panes");
+        assert_eq!(
+            terminal_agent(&ctx, "p9", &gus),
+            None,
+            "not the window's panes"
+        );
 
         crate::web_accounts::write_desktop_layout(&ctx.env, &layout("p9", false)).unwrap();
-        assert_eq!(terminal_agent(&ctx, "p9", &Principal::Token), None, "exited");
+        assert_eq!(
+            terminal_agent(&ctx, "p9", &Principal::Token),
+            None,
+            "exited"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -3953,7 +5196,13 @@ mod tests {
     }
 
     impl Terminals for FakeTerminals {
-        fn open(&self, id: &str, _cwd: Option<String>, _cols: u16, _rows: u16) -> Result<bool, String> {
+        fn open(
+            &self,
+            id: &str,
+            _cwd: Option<String>,
+            _cols: u16,
+            _rows: u16,
+        ) -> Result<bool, String> {
             let mut live = self.live.lock().unwrap();
             let created = !live.contains_key(id);
             live.entry(id.to_string()).or_default();
@@ -3963,7 +5212,12 @@ mod tests {
             let mut live = self.live.lock().unwrap();
             let subs = live.get_mut(id).ok_or("no such terminal")?;
             subs.retain(|tx| tx.send(format!("echo:{data}")).is_ok());
-            self.history.lock().unwrap().entry(id.to_string()).or_default().push_str(&format!("echo:{data}"));
+            self.history
+                .lock()
+                .unwrap()
+                .entry(id.to_string())
+                .or_default()
+                .push_str(&format!("echo:{data}"));
             Ok(())
         }
         fn resize(&self, _id: &str, _who: &Viewer, _cols: u16, _rows: u16) -> Result<(), String> {
@@ -4010,10 +5264,17 @@ mod tests {
         let mut length = None;
         loop {
             line.clear();
-            assert!(reader.read_line(&mut line).unwrap() > 0, "truncated HTTP headers");
-            if line == "\r\n" { break; }
+            assert!(
+                reader.read_line(&mut line).unwrap() > 0,
+                "truncated HTTP headers"
+            );
+            if line == "\r\n" {
+                break;
+            }
             if let Some((name, value)) = line.split_once(':') {
-                if name.eq_ignore_ascii_case("Content-Length") { length = Some(value.trim().parse::<usize>().unwrap()); }
+                if name.eq_ignore_ascii_case("Content-Length") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
             }
         }
         let mut body = vec![0; length.expect("a framed response body")];
@@ -4033,59 +5294,165 @@ mod tests {
         write_persisted(&env, &p).unwrap();
         let port = start_at(&env, &state, &p, None).unwrap();
         let open = r#"{"cwd":null,"cols":80,"rows":24}"#;
-        let (_, login) = call_as(port, "POST", "/v1/login", None, r#"{"name":"erin","password":"a long password"}"#);
-        let session = serde_json::from_str::<serde_json::Value>(&login).unwrap()["token"].as_str().unwrap().to_string();
+        let (_, login) = call_as(
+            port,
+            "POST",
+            "/v1/login",
+            None,
+            r#"{"name":"erin","password":"a long password"}"#,
+        );
+        let session = serde_json::from_str::<serde_json::Value>(&login).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let account = format!("Bearer {session}");
         let token = Some("Bearer t");
 
         // Off by default: neither the token nor an account opens a shell.
         assert_eq!(call(port, "POST", "/v1/terminals/web1", open).0, 403);
-        assert_eq!(call_as(port, "POST", "/v1/terminals/web1", Some(&account), open).0, 403);
-        assert!(call(port, "GET", "/v1/whoami", "").1.contains("\"terminal\":false"));
+        assert_eq!(
+            call_as(port, "POST", "/v1/terminals/web1", Some(&account), open).0,
+            403
+        );
+        assert!(call(port, "GET", "/v1/whoami", "")
+            .1
+            .contains("\"terminal\":false"));
 
         set_gateway_config(&env, &state, true, false, "full".into(), None, true).unwrap();
-        assert!(call(port, "GET", "/v1/whoami", "").1.contains("\"terminal\":true"));
+        assert!(call(port, "GET", "/v1/whoami", "")
+            .1
+            .contains("\"terminal\":true"));
         assert_eq!(call(port, "POST", "/v1/terminals/bad$id", open).0, 400);
 
         // The token shares the window's Screens, so it attaches to the window's
         // shells — and says it did not start one, so no startup is retyped.
         let (status, body) = call_as(port, "POST", "/v1/terminals/desktop-pane", token, open);
         assert_eq!((status, body.as_str()), (200, r#"{"created":false}"#));
-        assert_eq!(call_as(port, "POST", "/v1/terminals/desktop-pane/input", token, r#"{"data":"x"}"#).0, 200);
+        assert_eq!(
+            call_as(
+                port,
+                "POST",
+                "/v1/terminals/desktop-pane/input",
+                token,
+                r#"{"data":"x"}"#
+            )
+            .0,
+            200
+        );
         // A shell with no agent in it is read from its recent output.
         let (status, body) = call_as(port, "GET", "/v1/terminals/desktop-pane/read", token, "");
         assert_eq!(status, 200, "{body}");
         let read: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!((read["kind"].as_str(), read["text"].as_str()), (Some("shell"), Some("echo:x")));
-        assert_eq!(call_as(port, "GET", "/v1/terminals/desktop-pane/read", Some(&account), "").0, 404);
+        assert_eq!(
+            (read["kind"].as_str(), read["text"].as_str()),
+            (Some("shell"), Some("echo:x"))
+        );
+        assert_eq!(
+            call_as(
+                port,
+                "GET",
+                "/v1/terminals/desktop-pane/read",
+                Some(&account),
+                ""
+            )
+            .0,
+            404
+        );
         // An account reaches only what it opened.
-        assert_eq!(call_as(port, "POST", "/v1/terminals/desktop-pane", Some(&account), open).0, 409);
-        assert_eq!(call_as(port, "POST", "/v1/terminals/desktop-pane/input", Some(&account), r#"{"data":"x"}"#).0, 404);
+        assert_eq!(
+            call_as(
+                port,
+                "POST",
+                "/v1/terminals/desktop-pane",
+                Some(&account),
+                open
+            )
+            .0,
+            409
+        );
+        assert_eq!(
+            call_as(
+                port,
+                "POST",
+                "/v1/terminals/desktop-pane/input",
+                Some(&account),
+                r#"{"data":"x"}"#
+            )
+            .0,
+            404
+        );
         let (status, body) = call_as(port, "POST", "/v1/terminals/acct1", Some(&account), open);
         assert_eq!((status, body.as_str()), (200, r#"{"created":true}"#));
-        assert_eq!(call_as(port, "POST", "/v1/terminals/tok1", token, open).0, 200);
+        assert_eq!(
+            call_as(port, "POST", "/v1/terminals/tok1", token, open).0,
+            200
+        );
 
         // A file pasted in the browser is saved on this host under its own name;
         // the answer is its path, ready to type. Only into a shell one may use.
-        let (status, body) = call_as(port, "POST", "/v1/terminals/acct1/paste?name=..%2Freport%20v2.xlsx", Some(&account), "PK");
+        let (status, body) = call_as(
+            port,
+            "POST",
+            "/v1/terminals/acct1/paste?name=..%2Freport%20v2.xlsx",
+            Some(&account),
+            "PK",
+        );
         assert_eq!(status, 200, "{body}");
-        let text = serde_json::from_str::<serde_json::Value>(&body).unwrap()["text"].as_str().unwrap().to_string();
+        let text = serde_json::from_str::<serde_json::Value>(&body).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
         // Quoted as the host's shell wants it: single quotes on Unix, double on Windows.
         let saved = PathBuf::from(text.trim_end().trim_matches(|c| c == '\'' || c == '"'));
         assert_eq!(saved.file_name().unwrap(), "report v2.xlsx");
         assert!(saved.starts_with(std::env::temp_dir().join("osd-pastes")));
         assert_eq!(std::fs::read(&saved).unwrap(), b"PK");
         std::fs::remove_dir_all(saved.parent().unwrap()).unwrap();
-        assert_eq!(call_as(port, "POST", "/v1/terminals/desktop-pane/paste?name=a.png", Some(&account), "x").0, 404);
-        assert_eq!(call_as(port, "POST", "/v1/terminals/acct1/paste?name=..", Some(&account), "x").0, 400);
+        assert_eq!(
+            call_as(
+                port,
+                "POST",
+                "/v1/terminals/desktop-pane/paste?name=a.png",
+                Some(&account),
+                "x"
+            )
+            .0,
+            404
+        );
+        assert_eq!(
+            call_as(
+                port,
+                "POST",
+                "/v1/terminals/acct1/paste?name=..",
+                Some(&account),
+                "x"
+            )
+            .0,
+            400
+        );
 
         // Output streams as SSE; typing comes back through it.
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
-            .write_all(format!("GET /v1/terminals/acct1/output HTTP/1.1\r\nAuthorization: {account}\r\n\r\n").as_bytes())
+            .write_all(
+                format!(
+                    "GET /v1/terminals/acct1/output HTTP/1.1\r\nAuthorization: {account}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
             .unwrap();
         std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(call_as(port, "POST", "/v1/terminals/acct1/input", Some(&account), r#"{"data":"ls\n"}"#).0, 200);
+        assert_eq!(
+            call_as(
+                port,
+                "POST",
+                "/v1/terminals/acct1/input",
+                Some(&account),
+                r#"{"data":"ls\n"}"#
+            )
+            .0,
+            200
+        );
         std::thread::sleep(Duration::from_millis(100));
 
         // Read-only: no more shells; the account's are killed, the desktop's
@@ -4095,7 +5462,10 @@ mod tests {
         stream.read_to_string(&mut out).unwrap();
         assert!(out.contains("text/event-stream"), "{out}");
         assert!(out.contains(r#"data: "echo:ls\n""#), "{out}");
-        assert!(out.contains("event: exit"), "the stream ends when the shell is killed: {out}");
+        assert!(
+            out.contains("event: exit"),
+            "the stream ends when the shell is killed: {out}"
+        );
         assert_eq!(call(port, "POST", "/v1/terminals/web2", open).0, 403);
         assert_eq!(*fake.closed.lock().unwrap(), vec!["acct1".to_string()]);
         let live = fake.live.lock().unwrap();
@@ -4111,40 +5481,182 @@ mod tests {
         crate::web_accounts::set_password(&env, "finn", "a long password").unwrap();
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let sink = seen.clone();
-        let state = GatewayState::default()
-            .with_desktop_layout_listener(Arc::new(move |json: &str| sink.lock().unwrap().push(json.to_string())));
+        let state =
+            GatewayState::default().with_desktop_layout_listener(Arc::new(move |json: &str| {
+                sink.lock().unwrap().push(json.to_string())
+            }));
         let p = read_persisted(&env);
         let port = start_at(&env, &state, &p, None).unwrap();
         let token = Some("Bearer t");
 
-        assert_eq!(call_as(port, "GET", "/v1/layout/desktop", token, "").1, r#"{"rev":0,"layout":null}"#);
+        assert_eq!(
+            call_as(port, "GET", "/v1/layout/desktop", token, "").1,
+            r#"{"rev":0,"layout":null}"#
+        );
         let rev0 = crate::web_accounts::write_desktop_layout(&env, r#"{"groups":[1]}"#).unwrap();
         let (_, body) = call_as(port, "GET", "/v1/layout/desktop", token, "");
-        assert_eq!(body, format!(r#"{{"rev":{rev0},"layout":{{"groups":[1]}}}}"#));
+        assert_eq!(
+            body,
+            format!(r#"{{"rev":{rev0},"layout":{{"groups":[1]}}}}"#)
+        );
         // Nothing newer: an empty answer, so a mirroring client polls cheaply.
-        assert_eq!(call_as(port, "GET", &format!("/v1/layout/desktop?since={rev0}"), token, "").0, 204);
+        assert_eq!(
+            call_as(
+                port,
+                "GET",
+                &format!("/v1/layout/desktop?since={rev0}"),
+                token,
+                ""
+            )
+            .0,
+            204
+        );
 
         // A token client's change reaches the window, and raises the revision.
-        let (status, body) = call_as(port, "PUT", "/v1/layout/desktop", token, r#"{"groups":[2]}"#);
+        let (status, body) = call_as(
+            port,
+            "PUT",
+            "/v1/layout/desktop",
+            token,
+            r#"{"groups":[2]}"#,
+        );
         assert_eq!(status, 200);
-        let rev1: u64 = serde_json::from_str::<serde_json::Value>(&body).unwrap()["rev"].as_u64().unwrap();
+        let rev1: u64 = serde_json::from_str::<serde_json::Value>(&body).unwrap()["rev"]
+            .as_u64()
+            .unwrap();
         assert!(rev1 > rev0);
         assert_eq!(*seen.lock().unwrap(), vec![r#"{"groups":[2]}"#.to_string()]);
 
         // An account neither sees nor writes the window's Screens.
-        let (_, login) = call_as(port, "POST", "/v1/login", None, r#"{"name":"finn","password":"a long password"}"#);
-        let session = serde_json::from_str::<serde_json::Value>(&login).unwrap()["token"].as_str().unwrap().to_string();
+        let (_, login) = call_as(
+            port,
+            "POST",
+            "/v1/login",
+            None,
+            r#"{"name":"finn","password":"a long password"}"#,
+        );
+        let session = serde_json::from_str::<serde_json::Value>(&login).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let account = format!("Bearer {session}");
-        assert_eq!(call_as(port, "GET", "/v1/layout/desktop", Some(&account), "").0, 403);
-        assert_eq!(call_as(port, "PUT", "/v1/layout/desktop", Some(&account), r#"{"groups":[3]}"#).0, 403);
+        assert_eq!(
+            call_as(port, "GET", "/v1/layout/desktop", Some(&account), "").0,
+            403
+        );
+        assert_eq!(
+            call_as(
+                port,
+                "PUT",
+                "/v1/layout/desktop",
+                Some(&account),
+                r#"{"groups":[3]}"#
+            )
+            .0,
+            403
+        );
+        stop(&env, &state);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn model_settings_and_workflow_routes_are_owner_only_and_typed() {
+        let (env, dir) = env_with_recorded_port("model-workflow-owner", None);
+        crate::web_accounts::set_password(&env, "researcher", "a long password").unwrap();
+        let state = GatewayState::default();
+        let port = start_at(&env, &state, &read_persisted(&env), None).unwrap();
+        let (_, login) = call_as(
+            port,
+            "POST",
+            "/v1/login",
+            None,
+            r#"{"name":"researcher","password":"a long password"}"#,
+        );
+        let account = format!(
+            "Bearer {}",
+            serde_json::from_str::<serde_json::Value>(&login).unwrap()["token"]
+                .as_str()
+                .unwrap()
+        );
+        for (method, path) in [
+            ("GET", "/v1/model-settings"),
+            ("PATCH", "/v1/model-settings"),
+            ("POST", "/v1/model-settings/discover"),
+            ("POST", "/v1/model-settings/test"),
+            ("GET", "/v1/workflows"),
+            (
+                "GET",
+                "/v1/workflows/inspect?input=%7B%22runId%22%3A%22r%22%7D",
+            ),
+            ("POST", "/v1/workflows"),
+            ("POST", "/v1/workflows/request"),
+            ("POST", "/v1/workflows/start"),
+        ] {
+            assert_eq!(
+                call_as(port, method, path, None, "{}").0,
+                401,
+                "{method} {path}"
+            );
+            assert_eq!(
+                call_as(port, method, path, Some(&account), "{}").0,
+                403,
+                "{method} {path}"
+            );
+        }
+        let (status, body) = call(port, "GET", "/v1/model-settings", "");
+        assert_eq!(status, 200, "{body}");
+        let snapshot: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(snapshot["revision"].is_string());
+        for path in [
+            "/v1/model-settings/discover",
+            "/v1/model-settings/test",
+            "/v1/workflows/request",
+        ] {
+            let (status, body) = call(port, "POST", path, r#"{"unexpected":true}"#);
+            assert_eq!(status, 400, "{path}: {body}");
+        }
+        assert_eq!(
+            call(
+                port,
+                "PATCH",
+                "/v1/model-settings",
+                r#"{"change":{"kind":"setDefault","model":"x/y"}}"#
+            )
+            .0,
+            400
+        );
+        assert_eq!(
+            call(port, "PATCH", "/v1/agent-config", r#"{"provider":{}}"#).0,
+            403
+        );
+        // Agent sessions (identified by X-OSD-Origin-Session) cannot mutate host engines.
+        let agent_header = format!("Bearer {}\r\nX-OSD-Origin-Session: ses_main", read_persisted(&env).token);
+        for op in ["setDefaultEngine", "installEngine"] {
+            let (code, _) = call_as(
+                port,
+                "POST",
+                "/v1/workflows/request",
+                Some(&agent_header),
+                &serde_json::json!({ "operation": op, "input": { "engine": "evoflow" } }).to_string(),
+            );
+            assert_eq!(code, 403, "agent session must not invoke {op}");
+        }
         stop(&env, &state);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `call`, with a chosen credential header (or none).
-    fn call_as(port: u16, method: &str, path: &str, auth: Option<&str>, body: &str) -> (u16, String) {
+    fn call_as(
+        port: u16,
+        method: &str,
+        path: &str,
+        auth: Option<&str>,
+        body: &str,
+    ) -> (u16, String) {
         let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let auth = auth.map(|a| format!("Authorization: {a}\r\n")).unwrap_or_default();
+        let auth = auth
+            .map(|a| format!("Authorization: {a}\r\n"))
+            .unwrap_or_default();
         let req = format!(
             "{method} {path} HTTP/1.1\r\nHost: x\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
@@ -4168,7 +5680,11 @@ mod tests {
 
     impl StructureGateway {
         fn new(mode: &str) -> Self {
-            let temporary = std::env::temp_dir().join(format!("gw-structures-{}-{}", std::process::id(), random_hex(8)));
+            let temporary = std::env::temp_dir().join(format!(
+                "gw-structures-{}-{}",
+                std::process::id(),
+                random_hex(8)
+            ));
             let base = temporary.join("base");
             let owner = base.join("sessions/viewed + workspace");
             let active = temporary.join("active");
@@ -4176,20 +5692,46 @@ mod tests {
                 std::fs::create_dir_all(dir.join("crystals")).unwrap();
                 std::fs::write(dir.join(STRUCTURE_PATH), STRUCTURE_CIF).unwrap();
             }
-            let env = Env::new(temporary.join("state"), temporary.join("res"), Some(temporary.join("documents")), "test".into());
+            let env = Env::new(
+                temporary.join("state"),
+                temporary.join("res"),
+                Some(temporary.join("documents")),
+                "test".into(),
+            );
             let runtime = crate::runtime::runtime_root(&env).unwrap();
             std::fs::create_dir_all(&runtime).unwrap();
             crate::runtime::set_workspace_base(&env, base.to_string_lossy().into_owned()).unwrap();
-            std::fs::write(runtime.join("active-workspace.txt"), active.to_str().unwrap()).unwrap();
+            std::fs::write(
+                runtime.join("active-workspace.txt"),
+                active.to_str().unwrap(),
+            )
+            .unwrap();
             let state = GatewayState::default();
-            let p = Persisted { enabled: true, token: "t".into(), mode: mode.into(), ..Persisted::default() };
+            let p = Persisted {
+                enabled: true,
+                token: "t".into(),
+                mode: mode.into(),
+                ..Persisted::default()
+            };
             write_persisted(&env, &p).unwrap();
             let port = start_at(&env, &state, &p, None).unwrap();
-            Self { env, state, port, temporary, base, owner, active }
+            Self {
+                env,
+                state,
+                port,
+                temporary,
+                base,
+                owner,
+                active,
+            }
         }
 
         fn read_url(&self) -> String {
-            format!("/v1/structures/read?path={}&root=workspace&dir={}", enc(STRUCTURE_PATH), enc(self.owner.to_str().unwrap()))
+            format!(
+                "/v1/structures/read?path={}&root=workspace&dir={}",
+                enc(STRUCTURE_PATH),
+                enc(self.owner.to_str().unwrap())
+            )
         }
 
         fn save_body(&self, content: &str, expected_hash: &str, id: &str) -> serde_json::Value {
@@ -4199,7 +5741,12 @@ mod tests {
             })
         }
 
-        fn json(&self, method: &str, path: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
+        fn json(
+            &self,
+            method: &str,
+            path: &str,
+            body: &serde_json::Value,
+        ) -> (u16, serde_json::Value) {
             let (status, body) = call(self.port, method, path, &body.to_string());
             (status, serde_json::from_str(&body).unwrap())
         }
@@ -4216,7 +5763,9 @@ mod tests {
     #[test]
     fn structure_and_journal_routes_require_authentication() {
         let gateway = StructureGateway::new("full");
-        let save = gateway.save_body(STRUCTURE_CIF, &"a".repeat(64), "aa").to_string();
+        let save = gateway
+            .save_body(STRUCTURE_CIF, &"a".repeat(64), "aa")
+            .to_string();
         for (method, path, body) in [
             ("GET", gateway.read_url(), ""),
             ("POST", "/v1/structures/save".into(), save.as_str()),
@@ -4226,7 +5775,10 @@ mod tests {
             for auth in [None, Some("Bearer wrong-token")] {
                 let (status, body) = call_as(gateway.port, method, &path, auth, body);
                 assert_eq!(status, 401, "{method} {path}: {body}");
-                assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), serde_json::json!({"error":"unauthorized"}));
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+                    serde_json::json!({"error":"unauthorized"})
+                );
             }
         }
         assert!(!gateway.owner.join(".openscience").exists());
@@ -4247,11 +5799,23 @@ mod tests {
         assert_eq!(status, 200, "{saved}");
         assert_eq!(saved["version"], 1);
         assert_ne!(saved["hash"], original["hash"]);
-        assert_eq!(std::fs::read_to_string(gateway.owner.join(STRUCTURE_PATH)).unwrap(), content);
-        assert_eq!(std::fs::read_to_string(gateway.active.join(STRUCTURE_PATH)).unwrap(), STRUCTURE_CIF);
-        assert!(!gateway.active.join(".openscience/provenance.jsonl").exists());
+        assert_eq!(
+            std::fs::read_to_string(gateway.owner.join(STRUCTURE_PATH)).unwrap(),
+            content
+        );
+        assert_eq!(
+            std::fs::read_to_string(gateway.active.join(STRUCTURE_PATH)).unwrap(),
+            STRUCTURE_CIF
+        );
+        assert!(!gateway
+            .active
+            .join(".openscience/provenance.jsonl")
+            .exists());
         assert!(!gateway.base.join(".openscience/provenance.jsonl").exists());
-        assert_eq!(gateway.json("POST", "/v1/structures/save", &request), (200, saved.clone()));
+        assert_eq!(
+            gateway.json("POST", "/v1/structures/save", &request),
+            (200, saved.clone())
+        );
         let reused_id = gateway.save_body(STRUCTURE_CIF, original_hash, "ab-01");
         let (status, error) = gateway.json("POST", "/v1/structures/save", &reused_id);
         assert_eq!(status, 409, "{error}");
@@ -4263,11 +5827,23 @@ mod tests {
         assert_eq!(error["code"], "conflict");
         let later_content = STRUCTURE_CIF.replace("5.43", "5.45");
         let later = gateway.save_body(&later_content, saved["hash"].as_str().unwrap(), "ab-03");
-        assert_eq!(gateway.json("POST", "/v1/structures/save", &later).1["version"], 2);
-        assert_eq!(gateway.json("POST", "/v1/structures/save", &request), (200, saved));
-        assert_eq!(std::fs::read_to_string(gateway.owner.join(STRUCTURE_PATH)).unwrap(), later_content);
+        assert_eq!(
+            gateway.json("POST", "/v1/structures/save", &later).1["version"],
+            2
+        );
+        assert_eq!(
+            gateway.json("POST", "/v1/structures/save", &request),
+            (200, saved)
+        );
+        assert_eq!(
+            std::fs::read_to_string(gateway.owner.join(STRUCTURE_PATH)).unwrap(),
+            later_content
+        );
         let history = crate::provenance::versions_for(&gateway.owner, STRUCTURE_PATH).unwrap();
-        assert_eq!(history.iter().map(|r| r.version).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(
+            history.iter().map(|r| r.version).collect::<Vec<_>>(),
+            [1, 2]
+        );
         assert_eq!(history[0].call_id.as_deref(), Some("structure-edit:ab-01"));
         assert_eq!(history[1].content.as_deref(), Some(later_content.as_str()));
     }
@@ -4275,25 +5851,48 @@ mod tests {
     #[test]
     fn structure_gateway_defaults_and_explicit_roots_resolve_the_same_owner_for_read_and_save() {
         let gateway = StructureGateway::new("full");
-        for (root, directory) in [(None, &gateway.active), (Some("workspace"), &gateway.active), (Some("base"), &gateway.base)] {
-            let content = STRUCTURE_CIF.replace("5.43", if root == Some("base") { "5.46" } else { "5.47" });
+        for (root, directory) in [
+            (None, &gateway.active),
+            (Some("workspace"), &gateway.active),
+            (Some("base"), &gateway.base),
+        ] {
+            let content =
+                STRUCTURE_CIF.replace("5.43", if root == Some("base") { "5.46" } else { "5.47" });
             std::fs::write(directory.join(STRUCTURE_PATH), &content).unwrap();
-            let url = format!("/v1/structures/read?path={}{}", enc(STRUCTURE_PATH), root.map(|r| format!("&root={r}")).unwrap_or_default());
+            let url = format!(
+                "/v1/structures/read?path={}{}",
+                enc(STRUCTURE_PATH),
+                root.map(|r| format!("&root={r}")).unwrap_or_default()
+            );
             let (status, original) = gateway.json("GET", &url, &serde_json::Value::Null);
             assert_eq!(status, 200, "{original}");
             assert_eq!(original["content"], content);
-            let mut body = gateway.save_body(STRUCTURE_CIF, original["hash"].as_str().unwrap(), "ab-10");
+            let mut body =
+                gateway.save_body(STRUCTURE_CIF, original["hash"].as_str().unwrap(), "ab-10");
             body.as_object_mut().unwrap().remove("directory");
-            if let Some(root) = root { body["root"] = root.into(); }
-            else { body.as_object_mut().unwrap().remove("root"); }
+            if let Some(root) = root {
+                body["root"] = root.into();
+            } else {
+                body.as_object_mut().unwrap().remove("root");
+            }
             // None and workspace share one owner and must use different IDs.
             body["operationId"] = if root.is_none() { "ab-11" } else { "ab-10" }.into();
             let (status, saved) = gateway.json("POST", "/v1/structures/save", &body);
             assert_eq!(status, 200, "{saved}");
-            assert_eq!(std::fs::read_to_string(directory.join(STRUCTURE_PATH)).unwrap(), STRUCTURE_CIF);
+            assert_eq!(
+                std::fs::read_to_string(directory.join(STRUCTURE_PATH)).unwrap(),
+                STRUCTURE_CIF
+            );
         }
-        let base_url = format!("/v1/structures/read?path={}&root=base&dir={}", enc(STRUCTURE_PATH), enc(gateway.owner.to_str().unwrap()));
-        assert_eq!(gateway.json("GET", &base_url, &serde_json::Value::Null).1["content"], STRUCTURE_CIF);
+        let base_url = format!(
+            "/v1/structures/read?path={}&root=base&dir={}",
+            enc(STRUCTURE_PATH),
+            enc(gateway.owner.to_str().unwrap())
+        );
+        assert_eq!(
+            gateway.json("GET", &base_url, &serde_json::Value::Null).1["content"],
+            STRUCTURE_CIF
+        );
         assert!(!gateway.owner.join(".openscience").exists());
     }
 
@@ -4302,7 +5901,11 @@ mod tests {
         let gateway = StructureGateway::new("full");
         let (_, original) = gateway.json("GET", &gateway.read_url(), &serde_json::Value::Null);
         let valid = gateway.save_body(STRUCTURE_CIF, original["hash"].as_str().unwrap(), "ab-01");
-        for (correct, wrong) in [("directory", "dir"), ("expectedHash", "expected_hash"), ("operationId", "operation_id")] {
+        for (correct, wrong) in [
+            ("directory", "dir"),
+            ("expectedHash", "expected_hash"),
+            ("operationId", "operation_id"),
+        ] {
             let mut body = valid.clone();
             let value = body.as_object_mut().unwrap().remove(correct).unwrap();
             body[wrong] = value;
@@ -4312,7 +5915,10 @@ mod tests {
         }
         let (status, error) = call(gateway.port, "POST", "/v1/structures/save", "{invalid");
         assert_eq!(status, 400);
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&error).unwrap()["code"], "invalid_request");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&error).unwrap()["code"],
+            "invalid_request"
+        );
         let mut invalid = valid.clone();
         invalid["content"] = "print('not a structure')".into();
         let (status, error) = gateway.json("POST", "/v1/structures/save", &invalid);
@@ -4324,26 +5930,49 @@ mod tests {
         assert_eq!(status, 400, "{error}");
         assert_eq!(error["code"], "invalid_request");
         assert!(!gateway.owner.join(".openscience").exists());
-        assert_eq!(std::fs::read_to_string(gateway.owner.join(STRUCTURE_PATH)).unwrap(), STRUCTURE_CIF);
+        assert_eq!(
+            std::fs::read_to_string(gateway.owner.join(STRUCTURE_PATH)).unwrap(),
+            STRUCTURE_CIF
+        );
     }
 
     #[test]
     fn structure_gateway_accepts_five_mib_after_json_escaping_and_rejects_larger_content() {
         let gateway = StructureGateway::new("full");
         let (_, original) = gateway.json("GET", &gateway.read_url(), &serde_json::Value::Null);
-        let content = format!("{STRUCTURE_CIF}{}", "\t".repeat(crate::structure_file::MAX_CONTENT_BYTES - STRUCTURE_CIF.len()));
-        let body = gateway.save_body(&content, original["hash"].as_str().unwrap(), "ab-01").to_string();
-        assert!(body.len() > MAX_BODY, "JSON escaping must exceed the default HTTP cap");
+        let content = format!(
+            "{STRUCTURE_CIF}{}",
+            "\t".repeat(crate::structure_file::MAX_CONTENT_BYTES - STRUCTURE_CIF.len())
+        );
+        let body = gateway
+            .save_body(&content, original["hash"].as_str().unwrap(), "ab-01")
+            .to_string();
+        assert!(
+            body.len() > MAX_BODY,
+            "JSON escaping must exceed the default HTTP cap"
+        );
         let (status, result) = call(gateway.port, "POST", "/v1/structures/save", &body);
         assert_eq!(status, 200, "{result}");
         let saved: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert_eq!(saved["version"], 1);
-        let oversize = gateway.save_body(&format!("{content} "), saved["hash"].as_str().unwrap(), "ab-02");
+        let oversize = gateway.save_body(
+            &format!("{content} "),
+            saved["hash"].as_str().unwrap(),
+            "ab-02",
+        );
         let (status, error) = gateway.json("POST", "/v1/structures/save", &oversize);
         assert_eq!(status, 413, "{error}");
         assert_eq!(error["code"], "too_large");
-        assert_eq!(std::fs::read_to_string(gateway.owner.join(STRUCTURE_PATH)).unwrap(), content);
-        assert_eq!(crate::provenance::versions_for(&gateway.owner, STRUCTURE_PATH).unwrap().len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(gateway.owner.join(STRUCTURE_PATH)).unwrap(),
+            content
+        );
+        assert_eq!(
+            crate::provenance::versions_for(&gateway.owner, STRUCTURE_PATH)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     const LEGACY_KNOWLEDGE: &str = "# Knowledge Index\n\n- `knowledge/system.md`: `evolve-agent` model, duties, workspace, and memory structure.\n- `knowledge/current-state.md`: current goal, stage, and task status.\n";
@@ -4352,7 +5981,11 @@ mod tests {
     fn legacy_session_workspace(dir: &Path) {
         std::fs::create_dir_all(dir.join(".opencode/skills/legacy")).unwrap();
         std::fs::write(dir.join(".opencode/skills/legacy/SKILL.md"), "legacy skill").unwrap();
-        std::fs::write(dir.join(".opencode/opencode.json"), r#"{"model":"provider/model"}"#).unwrap();
+        std::fs::write(
+            dir.join(".opencode/opencode.json"),
+            r#"{"model":"provider/model"}"#,
+        )
+        .unwrap();
         std::fs::write(dir.join("KNOWLEDGE.md"), LEGACY_KNOWLEDGE).unwrap();
         std::fs::write(dir.join("AGENTS.md"), "User-owned research instructions\n").unwrap();
     }
@@ -4366,7 +5999,10 @@ mod tests {
     }
 
     fn runtime_not_started() -> (u16, serde_json::Value) {
-        (502, serde_json::json!({"error":"upstream: runtime not started"}))
+        (
+            502,
+            serde_json::json!({"error":"upstream: runtime not started"}),
+        )
     }
 
     #[test]
@@ -4377,44 +6013,123 @@ mod tests {
         let unrelated = gateway.temporary.join("unrelated-registered-workspace");
         for dir in [&selected, &unrelated] {
             std::fs::create_dir_all(dir).unwrap();
-            crate::project::import_project(&gateway.env, dir.to_str().unwrap().into(), Some("in-place".into())).unwrap();
+            crate::project::import_project(
+                &gateway.env,
+                dir.to_str().unwrap().into(),
+                Some("in-place".into()),
+            )
+            .unwrap();
             legacy_session_workspace(dir);
         }
         legacy_session_workspace(&gateway.owner);
         assert!(!selected.join(".agents/migration.json").exists());
         let body = serde_json::json!({"directory":selected,"title":"Migrated session"});
         for auth in [None, Some("Bearer wrong-token")] {
-            assert_eq!(call_as(gateway.port, "POST", "/v1/sessions", auth, &body.to_string()).0, 401);
+            assert_eq!(
+                call_as(
+                    gateway.port,
+                    "POST",
+                    "/v1/sessions",
+                    auth,
+                    &body.to_string()
+                )
+                .0,
+                401
+            );
             assert!(!selected.join(".agents").exists());
-            assert_eq!(std::fs::read_to_string(selected.join("KNOWLEDGE.md")).unwrap(), LEGACY_KNOWLEDGE);
+            assert_eq!(
+                std::fs::read_to_string(selected.join("KNOWLEDGE.md")).unwrap(),
+                LEGACY_KNOWLEDGE
+            );
         }
         // With no sidecar, reaching this exact error proves preparation ran
         // before endpoint lookup. No runtime lifecycle test hook is required.
         assert!(sidecar_url(gateway.env.runtime()).is_none());
-        assert_eq!(gateway.json("POST", "/v1/sessions", &body), runtime_not_started());
+        assert_eq!(
+            gateway.json("POST", "/v1/sessions", &body),
+            runtime_not_started()
+        );
         let marker = std::fs::read(selected.join(".agents/migration.json")).unwrap();
-        let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(selected.join(".agents/agent.json")).unwrap()).unwrap();
-        assert_eq!(config, serde_json::json!({"schemaVersion":1,"model":"provider/model"}));
-        assert_eq!(std::fs::read_to_string(selected.join(".agents/skills/legacy/SKILL.md")).unwrap(), "legacy skill");
-        assert_eq!(std::fs::read_to_string(selected.join("KNOWLEDGE.md")).unwrap(), UPGRADED_KNOWLEDGE);
-        assert_eq!(std::fs::read_to_string(selected.join("AGENTS.md")).unwrap(), "User-owned research instructions\n");
-        assert!(!selected.join("README.md").exists(), "existing projects must not be seeded");
+        let config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(selected.join(".agents/agent.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            config,
+            serde_json::json!({"schemaVersion":1,"model":"provider/model"})
+        );
+        assert_eq!(
+            std::fs::read_to_string(selected.join(".agents/skills/legacy/SKILL.md")).unwrap(),
+            "legacy skill"
+        );
+        assert_eq!(
+            std::fs::read_to_string(selected.join("KNOWLEDGE.md")).unwrap(),
+            UPGRADED_KNOWLEDGE
+        );
+        assert_eq!(
+            std::fs::read_to_string(selected.join("AGENTS.md")).unwrap(),
+            "User-owned research instructions\n"
+        );
+        assert!(
+            !selected.join("README.md").exists(),
+            "existing projects must not be seeded"
+        );
 
-        std::fs::write(selected.join(".agents/skills/legacy/SKILL.md"), "edited migrated skill").unwrap();
-        std::fs::write(selected.join(".opencode/skills/legacy/SKILL.md"), "changed legacy skill").unwrap();
-        std::fs::write(selected.join(".opencode/opencode.json"), r#"{"model":"changed/legacy"}"#).unwrap();
-        std::fs::write(selected.join("KNOWLEDGE.md"), "User-edited research memory\n").unwrap();
-        assert_eq!(gateway.json("POST", "/v1/sessions", &body), runtime_not_started());
-        assert_eq!(std::fs::read(selected.join(".agents/migration.json")).unwrap(), marker);
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(selected.join(".agents/agent.json")).unwrap()).unwrap(), config);
-        assert_eq!(std::fs::read_to_string(selected.join(".agents/skills/legacy/SKILL.md")).unwrap(), "edited migrated skill");
-        assert_eq!(std::fs::read_to_string(selected.join("KNOWLEDGE.md")).unwrap(), "User-edited research memory\n");
+        std::fs::write(
+            selected.join(".agents/skills/legacy/SKILL.md"),
+            "edited migrated skill",
+        )
+        .unwrap();
+        std::fs::write(
+            selected.join(".opencode/skills/legacy/SKILL.md"),
+            "changed legacy skill",
+        )
+        .unwrap();
+        std::fs::write(
+            selected.join(".opencode/opencode.json"),
+            r#"{"model":"changed/legacy"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            selected.join("KNOWLEDGE.md"),
+            "User-edited research memory\n",
+        )
+        .unwrap();
+        assert_eq!(
+            gateway.json("POST", "/v1/sessions", &body),
+            runtime_not_started()
+        );
+        assert_eq!(
+            std::fs::read(selected.join(".agents/migration.json")).unwrap(),
+            marker
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                &std::fs::read_to_string(selected.join(".agents/agent.json")).unwrap()
+            )
+            .unwrap(),
+            config
+        );
+        assert_eq!(
+            std::fs::read_to_string(selected.join(".agents/skills/legacy/SKILL.md")).unwrap(),
+            "edited migrated skill"
+        );
+        assert_eq!(
+            std::fs::read_to_string(selected.join("KNOWLEDGE.md")).unwrap(),
+            "User-edited research memory\n"
+        );
         for untouched in [&unrelated, &gateway.owner] {
             assert!(!untouched.join(".agents").exists());
-            assert_eq!(std::fs::read_to_string(untouched.join("KNOWLEDGE.md")).unwrap(), LEGACY_KNOWLEDGE);
+            assert_eq!(
+                std::fs::read_to_string(untouched.join("KNOWLEDGE.md")).unwrap(),
+                LEGACY_KNOWLEDGE
+            );
         }
         assert!(!gateway.active.join(".agents").exists());
-        assert_eq!(workspace_dir(&gateway.env).unwrap().canonicalize().unwrap(), gateway.active.canonicalize().unwrap());
+        assert_eq!(
+            workspace_dir(&gateway.env).unwrap().canonicalize().unwrap(),
+            gateway.active.canonicalize().unwrap()
+        );
     }
 
     #[test]
@@ -4423,11 +6138,24 @@ mod tests {
         bundle_session_upgrade(&gateway.env);
         legacy_session_workspace(&gateway.active);
         legacy_session_workspace(&gateway.owner);
-        assert_eq!(gateway.json("POST", "/v1/sessions", &serde_json::json!({"title":"Current workspace"})), runtime_not_started());
+        assert_eq!(
+            gateway.json(
+                "POST",
+                "/v1/sessions",
+                &serde_json::json!({"title":"Current workspace"})
+            ),
+            runtime_not_started()
+        );
         assert!(gateway.active.join(".agents/migration.json").is_file());
-        assert_eq!(std::fs::read_to_string(gateway.active.join("KNOWLEDGE.md")).unwrap(), UPGRADED_KNOWLEDGE);
+        assert_eq!(
+            std::fs::read_to_string(gateway.active.join("KNOWLEDGE.md")).unwrap(),
+            UPGRADED_KNOWLEDGE
+        );
         assert!(!gateway.owner.join(".agents").exists());
-        assert_eq!(std::fs::read_to_string(gateway.owner.join("KNOWLEDGE.md")).unwrap(), LEGACY_KNOWLEDGE);
+        assert_eq!(
+            std::fs::read_to_string(gateway.owner.join("KNOWLEDGE.md")).unwrap(),
+            LEGACY_KNOWLEDGE
+        );
     }
 
     #[test]
@@ -4436,20 +6164,45 @@ mod tests {
         bundle_session_upgrade(&gateway.env);
         let outside = gateway.temporary.join("unregistered-old-workspace");
         legacy_session_workspace(&outside);
-        let (status, error) = gateway.json("POST", "/v1/sessions", &serde_json::json!({"directory":outside}));
+        let (status, error) = gateway.json(
+            "POST",
+            "/v1/sessions",
+            &serde_json::json!({"directory":outside}),
+        );
         assert_eq!(status, 400, "{error}");
         assert_eq!(error["error"], "directory is outside the workspace");
         assert!(!outside.join(".agents").exists());
-        assert_eq!(std::fs::read_to_string(outside.join("KNOWLEDGE.md")).unwrap(), LEGACY_KNOWLEDGE);
+        assert_eq!(
+            std::fs::read_to_string(outside.join("KNOWLEDGE.md")).unwrap(),
+            LEGACY_KNOWLEDGE
+        );
 
         let read_only = StructureGateway::new("read-only");
         bundle_session_upgrade(&read_only.env);
         legacy_session_workspace(&read_only.owner);
-        assert_eq!(read_only.json("POST", "/v1/sessions", &serde_json::json!({"directory":read_only.owner})).0, 403);
-        let url = format!("/v1/questions?dir={}", enc(read_only.owner.to_str().unwrap()));
-        assert_eq!(read_only.json("GET", &url, &serde_json::Value::Null), runtime_not_started());
+        assert_eq!(
+            read_only
+                .json(
+                    "POST",
+                    "/v1/sessions",
+                    &serde_json::json!({"directory":read_only.owner})
+                )
+                .0,
+            403
+        );
+        let url = format!(
+            "/v1/questions?dir={}",
+            enc(read_only.owner.to_str().unwrap())
+        );
+        assert_eq!(
+            read_only.json("GET", &url, &serde_json::Value::Null),
+            runtime_not_started()
+        );
         assert!(!read_only.owner.join(".agents").exists());
-        assert_eq!(std::fs::read_to_string(read_only.owner.join("KNOWLEDGE.md")).unwrap(), LEGACY_KNOWLEDGE);
+        assert_eq!(
+            std::fs::read_to_string(read_only.owner.join("KNOWLEDGE.md")).unwrap(),
+            LEGACY_KNOWLEDGE
+        );
     }
 
     #[test]
@@ -4458,11 +6211,24 @@ mod tests {
         bundle_session_upgrade(&gateway.env);
         legacy_session_workspace(&gateway.owner);
         std::fs::write(gateway.owner.join(".agents"), "conflicting user file").unwrap();
-        let (status, error) = gateway.json("POST", "/v1/sessions", &serde_json::json!({"directory":gateway.owner}));
-        assert_eq!(status, 400, "migration must fail before the 502 endpoint lookup: {error}");
+        let (status, error) = gateway.json(
+            "POST",
+            "/v1/sessions",
+            &serde_json::json!({"directory":gateway.owner}),
+        );
+        assert_eq!(
+            status, 400,
+            "migration must fail before the 502 endpoint lookup: {error}"
+        );
         assert!(error["error"].is_string());
-        assert_eq!(std::fs::read_to_string(gateway.owner.join(".agents")).unwrap(), "conflicting user file");
-        assert_eq!(std::fs::read_to_string(gateway.owner.join("KNOWLEDGE.md")).unwrap(), LEGACY_KNOWLEDGE);
+        assert_eq!(
+            std::fs::read_to_string(gateway.owner.join(".agents")).unwrap(),
+            "conflicting user file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(gateway.owner.join("KNOWLEDGE.md")).unwrap(),
+            LEGACY_KNOWLEDGE
+        );
     }
 
     #[test]
@@ -4472,8 +6238,14 @@ mod tests {
         assert_eq!(status, 200);
         let hash = original["hash"].as_str().unwrap();
         for root in ["home", "disk", "unknown"] {
-            for dir in [String::new(), format!("&dir={}", enc(gateway.owner.to_str().unwrap()))] {
-                let url = format!("/v1/structures/read?path={}&root={root}{dir}", enc(STRUCTURE_PATH));
+            for dir in [
+                String::new(),
+                format!("&dir={}", enc(gateway.owner.to_str().unwrap())),
+            ] {
+                let url = format!(
+                    "/v1/structures/read?path={}&root={root}{dir}",
+                    enc(STRUCTURE_PATH)
+                );
                 let (status, error) = gateway.json("GET", &url, &serde_json::Value::Null);
                 assert_eq!(status, 400, "{url}: {error}");
                 assert_eq!(error["code"], "invalid_path");
@@ -4484,8 +6256,18 @@ mod tests {
             assert_eq!(status, 400, "{error}");
             assert_eq!(error["code"], "invalid_path");
         }
-        for path in ["../outside.cif", "crystals/../../outside.cif", "..\\outside.cif", "/outside.cif", "crystals/Si.cif:stream"] {
-            let url = format!("/v1/structures/read?path={}&dir={}", enc(path), enc(gateway.owner.to_str().unwrap()));
+        for path in [
+            "../outside.cif",
+            "crystals/../../outside.cif",
+            "..\\outside.cif",
+            "/outside.cif",
+            "crystals/Si.cif:stream",
+        ] {
+            let url = format!(
+                "/v1/structures/read?path={}&dir={}",
+                enc(path),
+                enc(gateway.owner.to_str().unwrap())
+            );
             let (status, error) = gateway.json("GET", &url, &serde_json::Value::Null);
             assert_eq!(status, 400, "{url}: {error}");
             assert_eq!(error["code"], "invalid_path");
@@ -4496,14 +6278,21 @@ mod tests {
         let untrusted = gateway.temporary.join("unregistered");
         std::fs::create_dir_all(untrusted.join("crystals")).unwrap();
         std::fs::write(untrusted.join(STRUCTURE_PATH), STRUCTURE_CIF).unwrap();
-        let url = format!("/v1/structures/read?path={}&dir={}", enc(STRUCTURE_PATH), enc(untrusted.to_str().unwrap()));
+        let url = format!(
+            "/v1/structures/read?path={}&dir={}",
+            enc(STRUCTURE_PATH),
+            enc(untrusted.to_str().unwrap())
+        );
         assert_eq!(gateway.json("GET", &url, &serde_json::Value::Null).0, 400);
         let mut body = gateway.save_body(STRUCTURE_CIF, hash, "ab-01");
         body["directory"] = serde_json::json!(untrusted);
         assert_eq!(gateway.json("POST", "/v1/structures/save", &body).0, 400);
         assert!(!gateway.owner.join(".openscience").exists());
         assert!(!untrusted.join(".openscience").exists());
-        assert_eq!(std::fs::read_to_string(gateway.owner.join(STRUCTURE_PATH)).unwrap(), STRUCTURE_CIF);
+        assert_eq!(
+            std::fs::read_to_string(gateway.owner.join(STRUCTURE_PATH)).unwrap(),
+            STRUCTURE_CIF
+        );
     }
 
     #[test]
@@ -4511,10 +6300,24 @@ mod tests {
         let gateway = StructureGateway::new("read-only");
         let (status, original) = gateway.json("GET", &gateway.read_url(), &serde_json::Value::Null);
         assert_eq!(status, 200);
-        let save = gateway.save_body(&STRUCTURE_CIF.replace("5.43", "5.44"), original["hash"].as_str().unwrap(), "ab-01");
-        assert_eq!(gateway.json("POST", "/v1/structures/save", &save), (403, serde_json::json!({"error":"token is read-only"})));
-        let (status, error) = gateway.json("POST", "/v1/journal/lookup", &serde_json::json!({"query":"https://invalid.example/"}));
-        assert_eq!((status, error), (400, serde_json::json!({"code":"invalid_query"})));
+        let save = gateway.save_body(
+            &STRUCTURE_CIF.replace("5.43", "5.44"),
+            original["hash"].as_str().unwrap(),
+            "ab-01",
+        );
+        assert_eq!(
+            gateway.json("POST", "/v1/structures/save", &save),
+            (403, serde_json::json!({"error":"token is read-only"}))
+        );
+        let (status, error) = gateway.json(
+            "POST",
+            "/v1/journal/lookup",
+            &serde_json::json!({"query":"https://invalid.example/"}),
+        );
+        assert_eq!(
+            (status, error),
+            (400, serde_json::json!({"code":"invalid_query"}))
+        );
         // A fresh host profile has no journal credential. The request must reach
         // the service, which reports configuration/store state rather than 403.
         let (status, result) = gateway.json("GET", "/v1/journal/status", &serde_json::Value::Null);
@@ -4522,12 +6325,37 @@ mod tests {
             assert_eq!(result, serde_json::json!({"configured":false}));
             "not_configured"
         } else {
-            assert_eq!((status, result), (503, serde_json::json!({"code":"credential_store_unavailable"})));
+            assert_eq!(
+                (status, result),
+                (
+                    503,
+                    serde_json::json!({"code":"credential_store_unavailable"})
+                )
+            );
             "credential_store_unavailable"
         };
-        assert_eq!(gateway.json("POST", "/v1/journal/lookup", &serde_json::json!({"query":"Nature"})), (503, serde_json::json!({"code":lookup_error})));
-        assert_eq!(gateway.json("POST", "/v1/journal/set-key", &serde_json::json!({"key":"forbidden"})).0, 403);
-        assert_eq!(std::fs::read_to_string(gateway.owner.join(STRUCTURE_PATH)).unwrap(), STRUCTURE_CIF);
+        assert_eq!(
+            gateway.json(
+                "POST",
+                "/v1/journal/lookup",
+                &serde_json::json!({"query":"Nature"})
+            ),
+            (503, serde_json::json!({"code":lookup_error}))
+        );
+        assert_eq!(
+            gateway
+                .json(
+                    "POST",
+                    "/v1/journal/set-key",
+                    &serde_json::json!({"key":"forbidden"})
+                )
+                .0,
+            403
+        );
+        assert_eq!(
+            std::fs::read_to_string(gateway.owner.join(STRUCTURE_PATH)).unwrap(),
+            STRUCTURE_CIF
+        );
         assert!(!gateway.owner.join(".openscience").exists());
     }
 
@@ -4539,33 +6367,75 @@ mod tests {
         let p = read_persisted(&env);
         let port = start_at(&env, &state, &p, None).unwrap();
 
-        let bad = call_as(port, "POST", "/v1/login", None, r#"{"name":"dana","password":"nope nope"}"#);
+        let bad = call_as(
+            port,
+            "POST",
+            "/v1/login",
+            None,
+            r#"{"name":"dana","password":"nope nope"}"#,
+        );
         assert_eq!(bad.0, 401);
-        let (status, body) = call_as(port, "POST", "/v1/login", None, r#"{"name":"Dana","password":"a long password"}"#);
+        let (status, body) = call_as(
+            port,
+            "POST",
+            "/v1/login",
+            None,
+            r#"{"name":"Dana","password":"a long password"}"#,
+        );
         assert_eq!(status, 200, "{body}");
-        let session = serde_json::from_str::<serde_json::Value>(&body).unwrap()["token"].as_str().unwrap().to_string();
+        let session = serde_json::from_str::<serde_json::Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         // The session stands in for the token everywhere the SPA sends one.
         let bearer = format!("Bearer {session}");
         let who = call_as(port, "GET", "/v1/whoami", Some(&bearer), "").1;
         assert!(who.contains(r#""user":"dana""#), "{who}");
-        let basic = format!("Basic {}", base64_encode(format!("opencode:{session}").as_bytes()));
+        let basic = format!(
+            "Basic {}",
+            base64_encode(format!("opencode:{session}").as_bytes())
+        );
         assert_eq!(call_as(port, "GET", "/v1/whoami", Some(&basic), "").0, 200);
-        assert_eq!(call_as(port, "GET", "/v1/whoami", Some("Bearer not-a-session"), "").0, 401);
+        assert_eq!(
+            call_as(port, "GET", "/v1/whoami", Some("Bearer not-a-session"), "").0,
+            401
+        );
         // The token still works, and is nobody's account.
-        assert!(call_as(port, "GET", "/v1/whoami", Some("Bearer t"), "").1.contains(r#""user":null"#));
+        assert!(call_as(port, "GET", "/v1/whoami", Some("Bearer t"), "")
+            .1
+            .contains(r#""user":null"#));
 
         // The account's layout lives here, whatever address it signs in from.
-        assert_eq!(call_as(port, "GET", "/v1/me/layout", Some(&bearer), "").1, "null");
+        assert_eq!(
+            call_as(port, "GET", "/v1/me/layout", Some(&bearer), "").1,
+            "null"
+        );
         let layout = r#"{"groups":[],"activeGroupId":""}"#;
-        assert_eq!(call_as(port, "PUT", "/v1/me/layout", Some(&bearer), layout).0, 200);
+        assert_eq!(
+            call_as(port, "PUT", "/v1/me/layout", Some(&bearer), layout).0,
+            200
+        );
         // Read-only stops workspace writes, not an account keeping its Screens.
         set_gateway_config(&env, &state, true, false, "read-only".into(), None, false).unwrap();
-        assert_eq!(call_as(port, "PUT", "/v1/me/layout", Some(&bearer), layout).0, 200);
-        assert_eq!(call_as(port, "GET", "/v1/me/layout", Some(&bearer), "").1, layout);
-        assert_eq!(call_as(port, "PUT", "/v1/me/layout", Some("Bearer t"), layout).0, 400, "the token has no layout");
+        assert_eq!(
+            call_as(port, "PUT", "/v1/me/layout", Some(&bearer), layout).0,
+            200
+        );
+        assert_eq!(
+            call_as(port, "GET", "/v1/me/layout", Some(&bearer), "").1,
+            layout
+        );
+        assert_eq!(
+            call_as(port, "PUT", "/v1/me/layout", Some("Bearer t"), layout).0,
+            400,
+            "the token has no layout"
+        );
 
-        assert_eq!(call_as(port, "POST", "/v1/logout", Some(&bearer), "").0, 200);
+        assert_eq!(
+            call_as(port, "POST", "/v1/logout", Some(&bearer), "").0,
+            200
+        );
         assert_eq!(call_as(port, "GET", "/v1/whoami", Some(&bearer), "").0, 401);
         stop(&env, &state);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -4577,7 +6447,8 @@ mod tests {
         assert_eq!(m["providerID"], "anthropic");
         assert_eq!(m["id"], "claude-sonnet-4-5");
         // A model id may itself contain slashes (openrouter names do).
-        let m = v2::model_ref("openrouter/qwen/qwen3-coder", Some("high")).expect("nested model id");
+        let m =
+            v2::model_ref("openrouter/qwen/qwen3-coder", Some("high")).expect("nested model id");
         assert_eq!(m["id"], "qwen/qwen3-coder");
         assert_eq!(m["variant"], "high");
         // A typo must be reported, never silently answered by another model.
@@ -4756,33 +6627,75 @@ mod tests {
         write_persisted(&env, &p).unwrap();
         let port = start_at(&env, &state, &p, None).unwrap();
         let name_of = |body: &str| {
-            serde_json::from_str::<serde_json::Value>(body).unwrap()["name"].as_str().unwrap().to_string()
+            serde_json::from_str::<serde_json::Value>(body).unwrap()["name"]
+                .as_str()
+                .unwrap()
+                .to_string()
         };
 
         let up = format!("/v1/fs/upload?name=fig.png&dir={ses_q}");
         let (s1, b1) = call(port, "POST", &up, "png-bytes");
         assert_eq!((s1, name_of(&b1)), (200, "fig.png".to_string()));
         let (s2, b2) = call(port, "POST", &up, "second");
-        assert_eq!((s2, name_of(&b2)), (200, "fig-1.png".to_string()), "a second upload must not overwrite");
+        assert_eq!(
+            (s2, name_of(&b2)),
+            (200, "fig-1.png".to_string()),
+            "a second upload must not overwrite"
+        );
         assert_eq!(std::fs::read(ses.join("fig.png")).unwrap(), b"png-bytes");
 
         // A name carrying a path keeps only its file name: it cannot climb out.
-        let (s, b) = call(port, "POST", &format!("/v1/fs/upload?name=..%2F..%2Fescape.txt&dir={ses_q}"), "x");
+        let (s, b) = call(
+            port,
+            "POST",
+            &format!("/v1/fs/upload?name=..%2F..%2Fescape.txt&dir={ses_q}"),
+            "x",
+        );
         assert_eq!((s, name_of(&b)), (200, "escape.txt".to_string()));
         assert!(!dir.join("escape.txt").exists() && !base.join("escape.txt").exists());
 
         // Only session folders: not the base folder, not anywhere else.
-        assert_eq!(call(port, "POST", "/v1/fs/upload?name=a.txt&root=base", "x").0, 400);
+        assert_eq!(
+            call(port, "POST", "/v1/fs/upload?name=a.txt&root=base", "x").0,
+            400
+        );
         let outside = enc(&dir.to_string_lossy());
-        assert_eq!(call(port, "POST", &format!("/v1/fs/upload?name=a.txt&dir={outside}"), "x").0, 400);
+        assert_eq!(
+            call(
+                port,
+                "POST",
+                &format!("/v1/fs/upload?name=a.txt&dir={outside}"),
+                "x"
+            )
+            .0,
+            400
+        );
         assert!(!dir.join("a.txt").exists());
 
         // Removing a chip deletes the upload; a nested name is refused.
         std::fs::create_dir_all(ses.join("sub")).unwrap();
         std::fs::write(ses.join("sub/keep.txt"), b"mine").unwrap();
-        assert_eq!(call(port, "POST", &format!("/v1/fs/discard?name=fig-1.png&dir={ses_q}"), "").0, 200);
+        assert_eq!(
+            call(
+                port,
+                "POST",
+                &format!("/v1/fs/discard?name=fig-1.png&dir={ses_q}"),
+                ""
+            )
+            .0,
+            200
+        );
         assert!(!ses.join("fig-1.png").exists() && ses.join("fig.png").exists());
-        assert_eq!(call(port, "POST", &format!("/v1/fs/discard?name=sub%2Fkeep.txt&dir={ses_q}"), "").0, 400);
+        assert_eq!(
+            call(
+                port,
+                "POST",
+                &format!("/v1/fs/discard?name=sub%2Fkeep.txt&dir={ses_q}"),
+                ""
+            )
+            .0,
+            400
+        );
         assert!(ses.join("sub/keep.txt").exists());
 
         // Too large is refused before the body is read.
@@ -4798,17 +6711,46 @@ mod tests {
 
         // A mention is located like on the desktop: by path, else by name in a
         // subfolder; a file that is not there is `null`, not a broken chip.
-        let path_of = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap()["path"].clone();
-        let (s, b) = call(port, "GET", &format!("/v1/fs/locate?path=keep.txt&dir={ses_q}"), "");
+        let path_of =
+            |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap()["path"].clone();
+        let (s, b) = call(
+            port,
+            "GET",
+            &format!("/v1/fs/locate?path=keep.txt&dir={ses_q}"),
+            "",
+        );
         assert_eq!((s, path_of(&b)), (200, serde_json::json!("sub/keep.txt")));
-        let (s, b) = call(port, "GET", &format!("/v1/fs/locate?path=gone.html&dir={ses_q}"), "");
+        let (s, b) = call(
+            port,
+            "GET",
+            &format!("/v1/fs/locate?path=gone.html&dir={ses_q}"),
+            "",
+        );
         assert_eq!((s, path_of(&b)), (200, serde_json::Value::Null));
-        assert_eq!(call(port, "GET", &format!("/v1/fs/locate?path=a.txt&dir={outside}"), "").0, 400);
+        assert_eq!(
+            call(
+                port,
+                "GET",
+                &format!("/v1/fs/locate?path=a.txt&dir={outside}"),
+                ""
+            )
+            .0,
+            400
+        );
 
         // A read-only token cannot write.
         set_gateway_config(&env, &state, true, false, "read-only".into(), None, false).unwrap();
         assert_eq!(call(port, "POST", &up, "x").0, 403);
-        assert_eq!(call(port, "POST", &format!("/v1/fs/discard?name=fig.png&dir={ses_q}"), "").0, 403);
+        assert_eq!(
+            call(
+                port,
+                "POST",
+                &format!("/v1/fs/discard?name=fig.png&dir={ses_q}"),
+                ""
+            )
+            .0,
+            403
+        );
         assert!(ses.join("fig.png").exists());
 
         stop(&env, &state);
@@ -4830,15 +6772,24 @@ mod tests {
         let port = start_at(&env, &state, &p, None).unwrap();
         set_gateway_config(&env, &state, true, false, "full".into(), None, true).unwrap();
         crate::web_accounts::set_password(&env, "erin", "a long password").unwrap();
-        let (_, login) = call_as(port, "POST", "/v1/login", None, r#"{"name":"erin","password":"a long password"}"#);
+        let (_, login) = call_as(
+            port,
+            "POST",
+            "/v1/login",
+            None,
+            r#"{"name":"erin","password":"a long password"}"#,
+        );
         let account = format!(
             "Bearer {}",
-            serde_json::from_str::<serde_json::Value>(&login).unwrap()["token"].as_str().unwrap()
+            serde_json::from_str::<serde_json::Value>(&login).unwrap()["token"]
+                .as_str()
+                .unwrap()
         );
 
         // Open the stream and collect its frames as they come.
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        s.write_all(b"GET /v1/mux HTTP/1.1\r\nAuthorization: Bearer t\r\n\r\n").unwrap();
+        s.write_all(b"GET /v1/mux HTTP/1.1\r\nAuthorization: Bearer t\r\n\r\n")
+            .unwrap();
         let frames = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
         {
             let frames = frames.clone();
@@ -4846,7 +6797,10 @@ mod tests {
             std::thread::spawn(move || {
                 for line in reader.lines().map_while(Result::ok) {
                     if let Some(json) = line.strip_prefix("data: ") {
-                        frames.lock().unwrap().push(serde_json::from_str(json).unwrap());
+                        frames
+                            .lock()
+                            .unwrap()
+                            .push(serde_json::from_str(json).unwrap());
                     }
                 }
             });
@@ -4861,24 +6815,40 @@ mod tests {
             false
         };
         assert!(wait_for(&|f| f["mux"].is_string()));
-        let id = frames.lock().unwrap()[0]["mux"].as_str().unwrap().to_string();
+        let id = frames.lock().unwrap()[0]["mux"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let change = |body: &str| call(port, "POST", &format!("/v1/mux/{id}"), body).0;
 
         // A shell's output arrives under the key the tab gave it.
-        assert_eq!(change(r#"{"add":[{"key":"t1","kind":"terminal","id":"desktop-pane"}]}"#), 200);
+        assert_eq!(
+            change(r#"{"add":[{"key":"t1","kind":"terminal","id":"desktop-pane"}]}"#),
+            200
+        );
         assert!(wait_for(&|f| f["k"] == "t1" && f["open"] == true));
         fake.write("desktop-pane", "ls").unwrap();
         assert!(wait_for(&|f| f["k"] == "t1" && f["d"] == "echo:ls"));
 
         // An account does not reach the window's shell: `gone`, nothing else.
         assert_eq!(
-            call_as(port, "POST", &format!("/v1/mux/{id}"), Some(&account), r#"{"add":[{"key":"t2","kind":"terminal","id":"desktop-pane"}]}"#).0,
+            call_as(
+                port,
+                "POST",
+                &format!("/v1/mux/{id}"),
+                Some(&account),
+                r#"{"add":[{"key":"t2","kind":"terminal","id":"desktop-pane"}]}"#
+            )
+            .0,
             200
         );
         assert!(wait_for(&|f| f["k"] == "t2" && f["gone"] == true));
 
         // No runtime here, so a folder's events cannot be followed: `gone`.
-        assert_eq!(change(r#"{"add":[{"key":"e1","kind":"events","directory":"/tmp"}]}"#), 200);
+        assert_eq!(
+            change(r#"{"add":[{"key":"e1","kind":"events","directory":"/tmp"}]}"#),
+            200
+        );
         assert!(wait_for(&|f| f["k"] == "e1" && f["gone"] == true));
 
         // Removed: the next output is not forwarded.
@@ -4889,7 +6859,10 @@ mod tests {
         assert!(!frames.lock().unwrap().iter().any(|f| f["d"] == "echo:pwd"));
 
         // Bad input and unknown streams are refused.
-        assert_eq!(change(r#"{"add":[{"key":"bad key!","kind":"terminal","id":"x"}]}"#), 400);
+        assert_eq!(
+            change(r#"{"add":[{"key":"bad key!","kind":"terminal","id":"x"}]}"#),
+            400
+        );
         assert_eq!(call(port, "POST", "/v1/mux/nope", r#"{"add":[]}"#).0, 404);
 
         // A read-only token can still change what it follows.
@@ -4905,7 +6878,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        assert_eq!(call(port, "POST", &format!("/v1/mux/{id}"), r#"{"remove":[]}"#).0, 404);
+        assert_eq!(
+            call(port, "POST", &format!("/v1/mux/{id}"), r#"{"remove":[]}"#).0,
+            404
+        );
 
         stop(&env, &state);
         std::fs::remove_dir_all(&dir).unwrap();

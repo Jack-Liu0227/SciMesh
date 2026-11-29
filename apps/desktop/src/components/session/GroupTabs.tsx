@@ -1,7 +1,6 @@
 import { useEffect, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useTranslation } from "react-i18next";
 import {
-  Bot,
   Check,
   ChevronDown,
   FileText,
@@ -34,7 +33,6 @@ import { isTauri } from "@/lib/tauri";
 import { isGatewayWeb, layoutSource, type LayoutSource } from "@/lib/webMode";
 import { switchLayoutSource } from "@/lib/layoutSync";
 import { startSessionScreen, useRuntimeStore } from "@/lib/runtime";
-import { ensureCliAgent, useInstalledAgents, type CliAgent } from "@/lib/cliAgents";
 import { useOverlayTitlebar, useUiStore } from "@/lib/store";
 import { overlayTitlebarStyle } from "@/lib/titlebar";
 import { cn } from "@/lib/cn";
@@ -51,18 +49,9 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
  * top-most element it owns the macOS overlay-titlebar clearance (traffic-light
  * inset + window-drag region), so no pane below needs to.
  */
-/**
- * New Screen — and, when the machine has coding agents installed, which one it
- * should run.
- *
- * A plain "+" could only ever mean "empty Screen", so switching to Claude Code
- * or Codex meant a trip through Settings. The agents offered here are detected
- * on PATH (`lib/cliAgents.ts`), so the menu describes THIS machine rather than a
- * fixed list of things that might not be installed.
- */
-function NewScreenButton({ onNewScreen }: { onNewScreen: (agentId?: string) => void }) {
+/** Create a screen with an OpenCode conversation or a local content pane. */
+function NewScreenButton({ onNewScreen }: { onNewScreen: () => void }) {
   const { t } = useTranslation(["session", "nav"]);
-  const agents = useInstalledAgents() ?? [];
   const [busy, setBusy] = useState(false);
   const addGroup = useLayoutStore((s) => s.addGroup);
   // A terminal opens where the work is: the active project's folder, or for
@@ -84,13 +73,6 @@ function NewScreenButton({ onNewScreen }: { onNewScreen: (agentId?: string) => v
     } finally {
       setBusy(false);
     }
-  };
-
-  /** A new conversation on this agent. Only that conversation runs on it;
-   *  every other one keeps its own agent. */
-  const run = (agent: CliAgent) => {
-    ensureCliAgent(agent);
-    onNewScreen(agent.id);
   };
 
   return (
@@ -156,24 +138,6 @@ function NewScreenButton({ onNewScreen }: { onNewScreen: (agentId?: string) => v
               </DropdownMenu.Item>
             </>
           )}
-          {agents.length > 0 && (
-            <>
-              <DropdownMenu.Separator className="my-1 h-px bg-faint" />
-              <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
-                {t("group.runAgent")}
-              </div>
-            </>
-          )}
-          {agents.map((agent) => (
-            <DropdownMenu.Item
-              key={agent.id}
-              onSelect={() => void run(agent)}
-              className="flex cursor-pointer items-center gap-2 rounded-input px-2 py-1.5 outline-none data-[highlighted]:bg-surface-2"
-            >
-              <Bot size={13} className="shrink-0 text-muted" />
-              {agent.name}
-            </DropdownMenu.Item>
-          ))}
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
@@ -639,7 +603,7 @@ export function GroupTabs() {
           })}
           {/* A new Screen is a new conversation in this project — never an
               empty Screen the user then has to fill. */}
-          <NewScreenButton onNewScreen={(agentId) => void startSessionScreen(projectId, agentId)} />
+          <NewScreenButton onNewScreen={() => void startSessionScreen(projectId)} />
         </div>
       </div>
       {confirmCloseId && (

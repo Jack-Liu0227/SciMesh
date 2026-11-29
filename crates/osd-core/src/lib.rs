@@ -27,7 +27,9 @@ mod ledger;
 pub mod model_catalog;
 pub mod model_prices;
 pub mod model_probe;
+pub mod model_settings;
 pub mod opencode_config;
+pub mod opencode_import;
 pub mod opencode_v2;
 pub mod project;
 pub mod provenance;
@@ -48,5 +50,8 @@ pub mod usage;
 pub mod usage_pricing;
 pub mod web_accounts;
 pub mod which;
+pub mod workflow;
+pub mod workflow_generation;
+pub mod workflow_runtime;
 
 pub use env::Env;

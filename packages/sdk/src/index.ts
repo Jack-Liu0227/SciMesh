@@ -1,6 +1,20 @@
 export { OpenCodeClient, ApiError, RequestTimeoutError, isApiStatus, toHistory } from "./OpenCodeClient";
 export type { CustomProviderModality, CustomProviderModel } from "./OpenCodeClient";
 export type { AgentRuntime } from "./runtime";
+export { ModelSettingsClient } from "./modelSettings";
+export type { ModelSettingsSnapshot, ModelSettingsChange, SaveModelSettings, ModelSettingsTransport, ModelDefinition, ModelCost, ModelEntrySource, ConfiguredModelProvider, ModelProviderDefinition, ModelCredentialChange, DiscoverModelSettings, DiscoveredModelSettings, ModelTestType, ModelTestObservation } from "./modelSettings";
+export { WorkflowClient, parseWorkflowDefinition } from "./workflow";
+export type {
+  WorkflowDefinition, WorkflowInputField, WorkflowLimits, WorkflowModelPolicy, WorkflowNode,
+  WorkflowErrorBehavior, WorkflowRetryPolicy, WorkflowNodeTestResult,
+  WorkflowBranchCondition, WorkflowIfElseBranch, WorkflowOutputContract, WorkflowArtifactInput,
+  WorkflowDraft, WorkflowRevision, WorkflowNodeStatus, WorkflowRunStatus,
+  WorkflowArtifactReceipt, WorkflowBinding, WorkflowHandoff, WorkflowPendingApproval, WorkflowAttempt,
+  WorkflowNodeExecution, WorkflowSnapshot, WorkflowEvent, WorkflowExpert,
+  WorkflowCapabilities, WorkflowCapabilityNodeKind, WorkflowValidationResult,
+  WorkflowRunExport, WorkflowBackup, WorkflowControl, WorkflowTransport,
+  SavedWorkflow, SaveWorkflowInput, WorkflowEngineId, WorkflowEngineDriverStatus, WorkflowEngineStatus,
+} from "./workflow";
 export { BaseAgentRuntime } from "./base-runtime";
 export {
   OPENCODE_VERSION,

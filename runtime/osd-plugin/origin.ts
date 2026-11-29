@@ -6,7 +6,10 @@
 export function removeConfigCredentials(environment: Record<string, string | undefined>): void {
   for (const name of Object.keys(environment)) {
     // Undefined also masks the parent value when the spawner extends process.env.
-    if (name.toUpperCase().startsWith("OSD_SECRET_")) environment[name] = undefined;
+    const upper = name.toUpperCase();
+    if (upper.startsWith("OSD_SECRET_") || upper === "OPENSCIENCE_GATEWAY_FILE") {
+      environment[name] = undefined;
+    }
   }
 }
 

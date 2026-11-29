@@ -44,6 +44,7 @@
     "@xterm/addon-unicode11": "0.10.0-beta.330",
     "@xterm/addon-webgl": "0.20.0-beta.329",
     "@xterm/xterm": "6.1.0-beta.336",
+    "@xyflow/react": "12.9.3",
     "clsx": "^2.1.1",
     "cmdk": "^1.0.0",
     "docx-preview": "^0.3.7",

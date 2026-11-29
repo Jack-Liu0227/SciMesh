@@ -73,6 +73,13 @@ osd — SciMesh without a window
   osd run ls
   osd run log <hash>
 
+  osd workflow engine               active workflow engine (langgraph/evoflow) and readiness
+  osd workflow experts              installed native research experts for workflows
+  osd workflow ls                   list workflow runs in the workspace
+  osd workflow start --file F [--wait]
+                                    start a workflow definition JSON from file
+  osd workflow inspect <run_id>     inspect workflow run status and node receipts
+
   osd fs ls [path]                  browse the workspace
   osd fs get <path> [--output F]    read one file
   osd fs put <file> [--session ID | --directory DIR] [--name N]

@@ -53,6 +53,8 @@ export interface AgentRuntime {
    *  recent window, so a session missing from it may simply be older. Throws
    *  when the runtime cannot answer — the caller must then assume it exists. */
   sessionExists(sessionId: string): Promise<boolean>;
+  /** Fetch authoritative session metadata when an event arrives before its list row. */
+  getSessionMeta?(sessionId: string): Promise<SessionMeta>;
   /** One page of conversation history, searched and paged on the server. */
   querySessions(query?: SessionQuery): Promise<SessionPage>;
   /** Archive a conversation, or restore it with `false`. Archiving never

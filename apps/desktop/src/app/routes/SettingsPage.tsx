@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SETTINGS_CHANGED } from "@/lib/settingsBridge";
 import {
   Check,
-  ChevronRight,
   Download,
   ExternalLink,
   FolderOpen,
@@ -36,11 +35,11 @@ import {
   type BrowserProfile,
   type ChromeInfo,
   importOpenCodeLogin,
+  type OpenCodeImportReport,
   isMacUA,
   isTauri,
   jupyterStatus,
   openExternal,
-  logDebug,
   openWorkspaceBase,
   pickFolder,
   pythonInterpreter,
@@ -56,12 +55,9 @@ import {
   getMirrorSetting,
   setMirrorSetting,
   type MirrorSetting,
-  probeEndpointModels,
-  type ProbedModel,
 } from "@/lib/tauri";
 import { useSetupStore } from "@/lib/setup";
 import { isGatewayWeb } from "@/lib/webMode";
-import { customProviderId } from "@/lib/customProviderId";
 import { listProvidersWithAvailability } from "@/lib/zenModels";
 import { RemoteComputeCard } from "@/components/settings/RemoteComputeCard";
 import { WebSignedIn } from "@/components/web/WebSignedIn";
@@ -74,9 +70,9 @@ import { DataFlowCard } from "@/components/settings/DataFlowCard";
 import { ComputerUseCard } from "@/components/settings/ComputerUseCard";
 import { UserBrowserCard } from "@/components/settings/UserBrowserCard";
 import { ModelBrowser } from "@/components/settings/ModelBrowser";
-import { fallbackDefaultModel, flattenModelOptions } from "@/components/settings/modelCatalog";
-import { ProviderManagerCard } from "@/components/settings/ProviderManagerCard";
-import { AgentModelsCard } from "@/components/settings/AgentModelsCard";
+import { flattenModelOptions } from "@/components/settings/modelCatalog";
+import { ModelConfigurationCard } from "@/components/settings/ModelConfigurationCard";
+import { enrichSelectionProviders, getModelSettingsClient, refreshModelSelectionPolicy, testConfiguredModel } from "@/lib/modelSettings";
 import { EasyScholarCard } from "@/components/settings/EasyScholarCard";
 import { MemoryCard } from "@/components/settings/MemoryCard";
 import { Row, Section, Switch } from "@/components/settings/Section";
@@ -114,34 +110,33 @@ const THEME_CUBES: readonly { mode: Theme; Icon: typeof IconLightOutlineMedium }
   { mode: "system", Icon: IconFollowsystemOutlineMedium },
 ];
 
+function ImportReportView({ report }: { report: OpenCodeImportReport }) {
+  const { t } = useTranslation("settings");
+  return <div role="status" className="mt-3 space-y-2 text-xs text-muted">
+    <p>{t(report.changed ? "providers.importApplied" : "providers.importUnchanged", {
+      providers: report.providersImported, models: report.modelsImported, credentials: report.credentialsImported,
+    })}</p>
+    {report.defaultModelImported && <p>{t("providers.importDefault")}</p>}
+    {report.sources.length > 0 && <details><summary className="cursor-pointer">{t("providers.importSources")}</summary>
+      <ul className="mt-1 space-y-1">{report.sources.map((source) => <li key={`${source.kind}:${source.path}`} className="break-all font-mono">{source.path}</li>)}</ul>
+    </details>}
+    {report.conflicts.length > 0 && <div><p>{t("providers.importConflicts")}</p><ul className="mt-1 space-y-1">
+      {report.conflicts.map((conflict, index) => <li key={index} className="break-all">{[conflict.providerId, conflict.field].filter(Boolean).join(" · ")}</li>)}
+    </ul></div>}
+    {report.skipped.length > 0 && <details><summary className="cursor-pointer">{t("providers.importSkipped")}</summary>
+      <ul className="mt-1 space-y-1">{report.skipped.map((entry, index) => <li key={index} className="break-words">{entry.source}: {entry.reason}</li>)}</ul>
+    </details>}
+    {report.sources.length === 0 && <p>{t("providers.importNotFound")}</p>}
+    {report.sources.length === 0 && report.searchedLocations.length > 0 && <details><summary className="cursor-pointer">{t("providers.importSources")}</summary>
+      <ul className="mt-1 space-y-1">{report.searchedLocations.map((path) => <li key={path} className="break-all font-mono">{path}</li>)}</ul>
+    </details>}
+  </div>;
+}
+
 /**
  * Settings. ONE configuration surface: everything talks to the bundled
  * OpenCode's own config/auth API — no separate "model key" concept.
  */
-/** One field of a form: its name on the left, the control on the right.
- *
- *  A label, not a placeholder. Placeholder text disappears the moment a field
- *  has a value, which is exactly when a reader most needs to know what they
- *  are looking at — six of them stacked is a form that cannot be read back. */
-function FieldRow({
-  label,
-  htmlFor,
-  children,
-}: {
-  label: string;
-  htmlFor: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="flex flex-col gap-1.5 border-t border-faint px-3 py-2.5 sm:flex-row sm:items-center sm:gap-3">
-      <label htmlFor={htmlFor} className="shrink-0 text-[13px] text-muted sm:w-[8.5rem]">
-        {label}
-      </label>
-      <div className="flex min-w-0 flex-1 items-center gap-2">{children}</div>
-    </div>
-  );
-}
-
 /** Remounted after `osd settings` changes a setting, so every card reads its
  *  value again instead of showing the one it loaded. */
 export function SettingsPage() {
@@ -225,13 +220,20 @@ function SettingsPageContent() {
   const setupGeneration = useSetupStore((s) => s.generation);
 
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const modelSettingsClient = getModelSettingsClient();
+  const runtimeProviders = useRuntimeStore((s) => s.providers);
+  const selectionProviders = useMemo(
+    () => enrichSelectionProviders(providers, runtimeProviders),
+    [providers, runtimeProviders],
+  );
   // The Models card's own lifecycle. "ready" is sticky across later refresh
   // failures (keep the last good list); a server-URL change resets it so a
   // different runtime can never render the previous runtime's catalog.
   const [catalogState, setCatalogState] = useState<"loading" | "ready" | "unavailable">("loading");
   const [authMethods, setAuthMethods] = useState<Record<string, ProviderAuthMethod[]>>({});
   const [catalog, setCatalog] = useState<ProviderCatalogEntry[]>([]);
-  const [customIds, setCustomIds] = useState<string[]>([]);
+  const [nativeConnectionsLoaded, setNativeConnectionsLoaded] = useState(false);
+  const [nativeConnectionsLoading, setNativeConnectionsLoading] = useState(false);
   const [mcpServers, setMcpServers] = useState<McpServer[]>([]);
   const [jupyter, setJupyter] = useState<JupyterStatus | null>(null);
   // Browser control (agent-browser): detected Chrome + profiles, and the choices
@@ -255,6 +257,9 @@ function SettingsPageContent() {
   const [mTarget, setMTarget] = useState("");
   const [wsPath, setWsPath] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [importReport, setImportReport] = useState<OpenCodeImportReport | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [modelRevision, setModelRevision] = useState(0);
   // The store owns "a model switch failed" (modelSwitchError): after a failed
   // apply the browser stays on screen for a retry instead of collapsing into
   // the connect prompt, no matter how the attempt failed.
@@ -262,20 +267,6 @@ function SettingsPageContent() {
   const modelSurfaceAvailable =
     connected || switching || (status === "error" && modelSwitchError !== null);
   const modelControlsBusy = busy || switching;
-
-  // Custom endpoint form (self-hosted / Ollama / OpenAI- or Anthropic-compatible).
-  const [showCustom, setShowCustom] = useState(false);
-  const [cName, setCName] = useState("");
-  const [cNpm, setCNpm] = useState("@ai-sdk/openai-compatible");
-  const [cUrl, setCUrl] = useState("");
-  const [cKey, setCKey] = useState("");
-  const [cModels, setCModels] = useState("");
-  // Optional context window for hand-typed model ids; probed models carry
-  // their own (cContexts). Empty → the SDK's 128k default.
-  const [cCtx, setCCtx] = useState("");
-  const [cDetected, setCDetected] = useState<ProbedModel[] | null>(null);
-  const [cDetecting, setCDetecting] = useState(false);
-  const [cContexts, setCContexts] = useState<Record<string, number>>({});
 
   // Connect-a-provider flow state.
   // The catalog is a CHANGE flow, not a permanent fixture: the page's job at
@@ -326,16 +317,7 @@ function SettingsPageContent() {
       setCatalogState((s) => (s === "ready" ? s : "unavailable"));
     }
     try {
-      const [m, c, custom, mcp] = await Promise.all([
-        client.listAuthMethods(),
-        client.listProviderCatalog(),
-        client.listCustomProviderIds(),
-        client.listMcpServers().catch(() => []),
-      ]);
-      setAuthMethods(m);
-      setCatalog(c.all);
-      setCustomIds(custom);
-      setMcpServers(mcp);
+      setMcpServers(await client.listMcpServers().catch(() => []));
       setJupyter(await jupyterStatus());
     } catch {
       /* runtime not ready yet */
@@ -354,6 +336,7 @@ function SettingsPageContent() {
   useEffect(() => {
     setProviders([]);
     setCatalogState("loading");
+    setCatalog([]); setAuthMethods({}); setNativeConnectionsLoaded(false);
   }, [serverUrl]);
   useEffect(() => {
     // The BASE folder — contains projects/ and sessions/. (The per-session
@@ -495,21 +478,8 @@ function SettingsPageContent() {
   // The one post-change sequence — run() and the background OAuth wait must
   // stay in lockstep, so they share it instead of each keeping a copy.
   const refreshAll = async () => {
-    const fresh = await refresh();
+    await refresh();
     await loadCatalog();
-    // A provider change can strand the configured default model (provider
-    // removed, or its models renamed): every later send then fails with
-    // "model not found" (#18). Re-point it at the closest surviving model
-    // while the change that broke it is still on screen.
-    const { defaultModel: current, setDefaultModel } = useRuntimeStore.getState();
-    const next = fresh && current ? fallbackDefaultModel(fresh, current) : null;
-    if (!next) return;
-    try {
-      await setDefaultModel(next);
-      toast.success(t("toast.defaultModelReset", { old: current, model: next }));
-    } catch (e) {
-      toast.error(`${t("toast.couldNotSetModel")}: ${e instanceof Error ? e.message : String(e)}`);
-    }
   };
 
   const run = async (label: string, fn: () => Promise<void>) => {
@@ -550,7 +520,10 @@ function SettingsPageContent() {
       if (providerID === "amazon-bedrock") {
         await getClient()!.setProviderRegion(providerID, bedrockRegion.trim());
       }
-      await getClient()!.setProviderApiKey(providerID, keyInput.trim());
+      if (!modelSettingsClient) throw new Error(t("modelConfig.unavailable"));
+      const current = await modelSettingsClient.list();
+      await modelSettingsClient.save({ expectedRevision: current.revision, change: { kind: "setProviderCredential", providerId: providerID, credential: { kind: "replace", value: keyInput.trim() } } });
+      setModelRevision((current) => current + 1);
       cancelOAuth(); // a pending browser login for this panel is now moot
       setKeyInput("");
       setConnectQuery("");
@@ -700,111 +673,6 @@ function SettingsPageContent() {
       setCodeInput("");
     });
 
-  const disconnectProvider = (providerID: string) =>
-    run(t("toast.couldNotRemove"), async () => {
-      const custom = customIds.includes(providerID);
-      // #37 diagnostics: record removals so a repro (e.g. "removing one provider
-      // makes every key stop being recognized") shows the provider set before and
-      // after, distinguishing a config vs. auth-store mismatch.
-      void logDebug(`[provider] disconnect ${providerID} (custom=${custom})`);
-      if (custom) {
-        // Custom endpoints live in the config file; removal restarts the sidecar.
-        await removeConfigEntry("provider", providerID);
-        await useRuntimeStore.getState().connectRetry();
-        // A custom provider's id is derived from its display name, and a key set
-        // via the key panel is stored separately in the auth store keyed by that
-        // id. Removing only the config entry leaves that credential behind, so
-        // re-adding the endpoint appears to "only work when the name matches
-        // exactly" — the stale key silently re-attaches (#37). Clear it too.
-        // Best-effort: most custom providers carry their key inline (no auth
-        // entry), and DELETE on a missing one is expected to fail.
-        await getClient()!.removeProviderAuth(providerID).catch(() => undefined);
-      } else {
-        await getClient()!.removeProviderAuth(providerID);
-      }
-      try {
-        const provs = await getClient()!.listProviders();
-        void logDebug(`[provider] after removing ${providerID}: providers=[${provs.map((p) => p.id).join(",")}]`);
-      } catch (e) {
-        void logDebug(`[provider] post-remove probe failed: ${e instanceof Error ? e.message : String(e)}`);
-      }
-      toast.success(t("toast.providerRemoved", { providerID }));
-    });
-
-  // Ask the endpoint itself which models it serves (and their context windows
-  // where reported — Ollama native, vLLM, OpenRouter). Results render as
-  // toggleable chips; contexts ride along into saveCustom.
-  const fetchCustomModels = async () => {
-    if (!cUrl.trim()) {
-      toast.error(t("toast.endpointFieldsRequired"));
-      return;
-    }
-    setCDetecting(true);
-    try {
-      const { baseUrl, models: found } = await probeEndpointModels(
-        cUrl.trim(),
-        cKey.trim() || undefined,
-        cNpm === "@ai-sdk/anthropic" ? "anthropic" : "openai",
-      );
-      if (baseUrl !== cUrl.trim()) {
-        setCUrl(baseUrl);
-        toast.success(t("toast.baseUrlCorrected", { url: baseUrl }));
-      }
-      setCDetected(found);
-      setCContexts((prev) => {
-        const next = { ...prev };
-        for (const m of found) if (m.context) next[m.id] = m.context;
-        return next;
-      });
-    } catch (err) {
-      toast.error(`${t("toast.couldNotFetchModels")}: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setCDetecting(false);
-    }
-  };
-
-  const modelList = (s: string) => s.split(",").map((v) => v.trim()).filter(Boolean);
-
-  const toggleDetectedModel = (id: string) => {
-    const models = modelList(cModels);
-    const next = models.includes(id) ? models.filter((m) => m !== id) : [...models, id];
-    setCModels(next.join(", "));
-  };
-
-  const saveCustom = () =>
-    run(t("toast.couldNotAddEndpoint"), async () => {
-      const id = customProviderId(cName);
-      const models = modelList(cModels);
-      if (!id || !cUrl.trim() || models.length === 0) {
-        toast.error(t("toast.endpointFieldsRequired"));
-        return;
-      }
-      // Per-model context: probed value first, else the optional typed one.
-      const typedCtx = Number.parseInt(cCtx.trim(), 10);
-      const contexts: Record<string, number> = {};
-      for (const m of models) {
-        const ctx = cContexts[m] ?? (Number.isFinite(typedCtx) && typedCtx > 0 ? typedCtx : 0);
-        if (ctx > 0) contexts[m] = ctx;
-      }
-      await getClient()!.addCustomProvider(id, {
-        name: cName.trim(),
-        npm: cNpm,
-        baseURL: cUrl.trim(),
-        apiKey: cKey.trim() || undefined,
-        models,
-        contexts,
-      });
-      toast.success(t("toast.endpointAdded", { name: cName.trim() }));
-      setShowCustom(false);
-      setCName("");
-      setCUrl("");
-      setCKey("");
-      setCModels("");
-      setCCtx("");
-      setCDetected(null);
-      setCContexts({});
-    });
-
   const addMcp = () =>
     run(t("toast.couldNotAddMcp"), async () => {
       const name = mName.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
@@ -873,17 +741,38 @@ function SettingsPageContent() {
 
   const importLogin = () =>
     run(t("toast.importFailed"), async () => {
-      const found = await importOpenCodeLogin();
-      if (!found) {
-        toast.error(t("toast.noOpenCodeLoginFound"));
-        return;
+      setImportError(null);
+      try {
+        const report = await importOpenCodeLogin();
+        setImportReport(report);
+        if (report.runtimeRestarted && !(await useRuntimeStore.getState().connectRetry(12))) {
+          throw new Error(t("modelConfig.applyFailed"));
+        }
+        await refreshModelSelectionPolicy();
+        setModelRevision((current) => current + 1);
+        await refresh();
+      } catch (err) {
+        setImportError(err instanceof Error ? err.message : String(err));
+        throw err;
       }
-      // Refresh the provider lists with the imported credentials.
-      await useRuntimeStore.getState().connectRetry();
-      toast.success(t("toast.importedLogin"));
     });
 
-  // Resolve the search box to a catalog entry (by id or exact name).
+  const loadNativeConnections = async () => {
+    if (nativeConnectionsLoaded || nativeConnectionsLoading || !connected) return;
+    const client = getClient();
+    if (!client) return;
+    setNativeConnectionsLoading(true);
+    try {
+      const [methods, entries] = await Promise.all([client.listAuthMethods(), client.listProviderCatalog()]);
+      setAuthMethods(methods);
+      setCatalog(entries.all.filter((entry) => (methods[entry.id] ?? []).length > 0));
+      setNativeConnectionsLoaded(true);
+    } catch (error) {
+      toast.error(`${t("providers.signInUnavailable")}: ${error instanceof Error ? error.message : String(error)}`);
+    } finally { setNativeConnectionsLoading(false); }
+  };
+
+  // Native sign-in selection uses the runtime integration identity.
   const q = connectQuery.trim().toLowerCase();
   const selected =
     catalog.find((p) => p.id === q) ?? catalog.find((p) => p.name.toLowerCase() === q) ?? null;
@@ -921,6 +810,8 @@ function SettingsPageContent() {
         .map((method, index) => ({ method, index }))
         .filter(({ method }) => method.type === "oauth")
     : [];
+
+  const hasApiKeyMethod = selected ? (authMethods[selected.id] ?? []).some((method) => method.type === "api") : false;
 
   // The web client's navigation hides these, but the route still resolves — a
   // typed or shared `/settings/connectors` would otherwise render a card whose
@@ -1109,7 +1000,7 @@ function SettingsPageContent() {
               {modelBrowserOpen && (
                 <div className="border-t border-faint">
                   <ModelBrowser
-                    providers={providers}
+                    providers={selectionProviders}
                     defaultModel={defaultModel}
                     busy={modelControlsBusy}
                     onSelect={async (model) => {
@@ -1130,107 +1021,42 @@ function SettingsPageContent() {
         {/* ---- Persistent memory layers ---- */}
         {section === "memory" && <MemoryCard />}
 
-        {/* ---- Providers ---- */}
-        {section === "agents" && (
-        <ProviderManagerCard
-          providers={providers}
-          // The web client can only read this surface, so say so up front
-          // instead of describing writes it cannot make (#119).
-          hint={isGatewayWeb ? t("providers.webHint") : undefined}
-        >
-          {!connected ? (
-            <p className="px-4 py-3 text-[13px] text-muted">{t("providers.connectPrompt")}</p>
-          ) : (
-            <>
-              <div>
-                {providers.map((p, i) => (
-                  <div
-                    key={p.id}
-                    className={cn(
-                      "flex h-10 items-center gap-2.5 bg-surface px-3 text-[13px]",
-                      i > 0 && "border-t border-faint",
-                    )}
-                  >
-                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ok" />
-                    <span className="font-medium text-text">{p.name}</span>
-                    <span className="text-xs text-muted">
-                      {/* Counts what the picker will offer — a model the
-                          provider has retired is not one of them. */}
-                      {t("providers.modelCount", {
-                        count: p.models.filter((m) => m.available !== false).length,
-                      })}
-                    </span>
-                    <div className="flex-1" />
-                    {p.id === "opencode" ? (
-                      <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[10px] uppercase tracking-wide text-muted ring-1 ring-border">
-                        {t("providers.builtInFree")}
-                      </span>
-                    ) : isGatewayWeb ? null : (
-                      <button
-                        className="text-xs text-muted transition-colors hover:text-error"
-                        onClick={() => void disconnectProvider(p.id)}
-                        disabled={busy}
-                        title={t("providers.removeTitle")}
-                      >
-                        {t("common:actions.remove")}
-                      </button>
-                    )}
-                  </div>
-                ))}
+        {section === "agents" && isTauri && (
+          <Section title={t("providers.importTitle")} hint={t("providers.importHint")} flush>
+            <div className="px-4 py-3">
+              <button className={btnGhost()} onClick={() => void importLogin()} disabled={busy}>
+                <Download size={13} />{t("providers.importLogin")}
+              </button>
+              {importError && <p role="alert" className="mt-2 break-words text-xs text-error">{importError}</p>}
+              {importReport && <ImportReportView report={importReport} />}
+            </div>
+          </Section>
+        )}
 
-                {isGatewayWeb ? (
-                  /* Every write here is refused by the gateway by design —
-                     API keys and provider config never cross the wire — so the
-                     web client shows what is connected and says where to change
-                     it, instead of forms that 403 on submit (#119). */
-                  <p
-                    className={cn(
-                      "p-3 text-[13px] leading-relaxed text-muted",
-                      // Only a separator from the rows above — as the card's
-                      // first child it would double the container's own border.
-                      providers.length > 0 && "border-t border-faint",
-                    )}
-                  >
-                    {t("providers.webNote")}
-                  </p>
-                ) : (
-                  <>
-                  {/* Connect a provider.
-                      A labelled band, not just another row: above it is what IS
-                      connected, below it is a form that CHANGES that. Running
-                      the two together is what made this card unreadable — the
-                      search field looked like a filter over the list above it. */}
-                  <div className="border-t border-faint bg-surface-2/50 px-3 py-2">
-                    <div className="text-[11px] font-semibold uppercase tracking-wide text-muted">
-                      {t("providers.addTitle")}
-                    </div>
-                  </div>
-                  <div className="border-t border-faint p-3">
-                    <div className="relative">
-                      <Search
-                        size={13}
-                        className="pointer-events-none absolute left-3 top-1/2 -mt-[6.5px] text-muted"
-                      />
-                      <input
-                        list="provider-catalog"
-                        value={connectQuery}
-                        onChange={(e) => {
-                          setConnectQuery(e.target.value);
-                          cancelOAuth();
-                          setPromptInputs({});
-                        }}
-                        placeholder={t("providers.searchPlaceholder", { count: catalog.length })}
-                        className={inputCls("w-full pl-8")}
-                      />
-                      <datalist id="provider-catalog">
-                        {catalog.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name}
-                          </option>
-                        ))}
-                      </datalist>
-                    </div>
+        {/* ---- Provider & model configuration ---- */}
+        {section === "agents" && modelSettingsClient && <ModelConfigurationCard client={modelSettingsClient} catalog={providers} revisionKey={modelRevision} onChanged={async () => {
+          await refreshModelSelectionPolicy();
+          const runtime = useRuntimeStore.getState();
+          if (isTauri || runtime.workspace !== null) {
+            await runtime.reloadRuntimeConfig(async () => {});
+          }
+          await refresh();
+        }} onTest={testConfiguredModel} />}
 
+        {section === "agents" && isTauri && (
+          <Section title={t("providers.nativeSignInTitle")} hint={t("providers.nativeSignInHint")} flush>
+            <details onToggle={(event) => { if (event.currentTarget.open) void loadNativeConnections(); }}>
+              <summary className="cursor-pointer px-4 py-3 text-xs text-text">{t("providers.openNativeSignIn")}</summary>
+              {!connected ? <p className="px-4 pb-3 text-xs text-muted">{t("providers.connectPrompt")}</p> : (
+                <div className="border-t border-faint p-3">
+                  {nativeConnectionsLoading && <p className="mb-2 text-xs text-muted">{t("providers.loadingSignIn")}</p>}
+                  <label className="block text-xs text-muted">{t("providers.nativeService")}
+                    <select aria-label={t("providers.nativeService")} value={connectQuery} className={inputCls("mt-1 w-full")}
+                      onChange={(event) => { setConnectQuery(event.target.value); cancelOAuth(); setPromptInputs({}); setKeyInput(""); }}>
+                      <option value="">{t("providers.chooseNativeService")}</option>
+                      {catalog.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+                    </select>
+                  </label>
                     {selected && (
                       <div className="mt-2 space-y-2">
                         {oauthMethods.map(({ method: m, index: i }) =>
@@ -1288,7 +1114,7 @@ function SettingsPageContent() {
                           />
                         )}
 
-                        <div className="flex items-center gap-2">
+                        {hasApiKeyMethod && <div className="flex items-center gap-2">
                           <input
                             type="password"
                             value={keyInput}
@@ -1308,7 +1134,7 @@ function SettingsPageContent() {
                           >
                             <Check size={13} /> {t("common:actions.save")}
                           </button>
-                        </div>
+                        </div>}
                       </div>
                     )}
 
@@ -1350,162 +1176,11 @@ function SettingsPageContent() {
                         )}
                       </div>
                     )}
-                  </div>
-
-                  {/* Custom endpoint */}
-                  <div className="border-t border-faint">
-                    <button
-                      className="flex h-10 w-full items-center gap-2 px-3 text-left text-[13px] text-muted transition-colors hover:text-text"
-                      onClick={() => setShowCustom((s) => !s)}
-                      aria-expanded={showCustom}
-                    >
-                      <ChevronRight
-                        size={13}
-                        className={cn("transition-transform", showCustom && "rotate-90")}
-                      />
-                      {t("providers.customEndpoint")}
-                      <span className="text-xs text-muted/70">
-                        {t("providers.customEndpointHint")}
-                      </span>
-                    </button>
-                    {showCustom && (
-                      /* Labelled rows, not a stack of placeholder-only boxes:
-                         a placeholder is gone the moment you type into it, so
-                         six of them side by side leave a form nobody can read
-                         back. Same label→control grammar as every other row on
-                         this page. */
-                      <div>
-                        <FieldRow htmlFor="custom-name" label={t("providers.fieldName")}>
-                          <input
-                            id="custom-name"
-                            value={cName}
-                            onChange={(e) => setCName(e.target.value)}
-                            placeholder={t("providers.customNamePlaceholder")}
-                            className={inputCls("min-w-0 flex-1")}
-                          />
-                        </FieldRow>
-                        <FieldRow htmlFor="custom-style" label={t("providers.fieldApiStyle")}>
-                          <select
-                            id="custom-style"
-                            value={cNpm}
-                            onChange={(e) => setCNpm(e.target.value)}
-                            className={selectCls("min-w-0 flex-1")}
-                          >
-                            <option value="@ai-sdk/openai-compatible">{t("providers.openaiCompatible")}</option>
-                            <option value="@ai-sdk/anthropic">{t("providers.anthropicCompatible")}</option>
-                          </select>
-                        </FieldRow>
-                        <FieldRow htmlFor="custom-url" label={t("providers.fieldBaseUrl")}>
-                          <input
-                            id="custom-url"
-                            value={cUrl}
-                            onChange={(e) => setCUrl(e.target.value)}
-                            placeholder={t("providers.customUrlPlaceholder")}
-                            className={inputCls("min-w-0 flex-1 font-mono")}
-                          />
-                        </FieldRow>
-                        <FieldRow htmlFor="custom-key" label={t("providers.fieldApiKey")}>
-                          <input
-                            id="custom-key"
-                            type="password"
-                            value={cKey}
-                            onChange={(e) => setCKey(e.target.value)}
-                            placeholder={t("providers.customKeyPlaceholder")}
-                            className={inputCls("min-w-0 flex-1 font-mono")}
-                          />
-                        </FieldRow>
-                        <FieldRow htmlFor="custom-models" label={t("providers.fieldModels")}>
-                          <input
-                            id="custom-models"
-                            value={cModels}
-                            onChange={(e) => setCModels(e.target.value)}
-                            placeholder={t("providers.customModelsPlaceholder")}
-                            className={inputCls("min-w-0 flex-1 font-mono")}
-                          />
-                          {/* Beside the field it fills, not stranded next to the
-                              context window it has nothing to do with. */}
-                          {isTauri && (
-                            <button
-                              className={btnGhost("shrink-0")}
-                              onClick={() => void fetchCustomModels()}
-                              disabled={cDetecting || !cUrl.trim()}
-                            >
-                              {cDetecting ? t("providers.fetchingModels") : t("providers.fetchModels")}
-                            </button>
-                          )}
-                        </FieldRow>
-                        {cDetected !== null && (
-                          <div className="flex flex-wrap gap-1.5 border-t border-faint px-3 py-2.5 sm:pl-[9.6rem]">
-                            {cDetected.length === 0 && (
-                              <span className="text-xs text-muted">{t("providers.noModelsFound")}</span>
-                            )}
-                            {cDetected.map((m) => {
-                              const selected = modelList(cModels).includes(m.id);
-                              return (
-                                <button
-                                  key={m.id}
-                                  onClick={() => toggleDetectedModel(m.id)}
-                                  aria-pressed={selected}
-                                  className={cn(
-                                    "rounded-full border px-2.5 py-1 font-mono text-xs transition-colors",
-                                    selected
-                                      ? "border-accent bg-accent/10 text-text"
-                                      : "border-faint text-muted hover:text-text",
-                                  )}
-                                >
-                                  {m.id}
-                                  {m.context ? (
-                                    <span className="text-muted"> · {`${Math.round(m.context / 1000)}k`}</span>
-                                  ) : null}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-                        <FieldRow htmlFor="custom-context" label={t("providers.fieldContext")}>
-                          <input
-                            id="custom-context"
-                            inputMode="numeric"
-                            value={cCtx}
-                            onChange={(e) => setCCtx(e.target.value.replace(/[^0-9]/g, ""))}
-                            placeholder={t("providers.customContextPlaceholder")}
-                            className={inputCls("min-w-0 flex-1 font-mono")}
-                          />
-                        </FieldRow>
-                        <div className="flex items-center justify-end gap-2 border-t border-faint px-3 py-2.5">
-                          <button className={btnGhost()} onClick={() => setShowCustom(false)}>
-                            {t("common:actions.cancel")}
-                          </button>
-                          <button className={btnAccent()} onClick={() => void saveCustom()} disabled={busy}>
-                            {t("providers.addEndpoint")}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                  </>
-                )}
-              </div>
-
-              {isTauri && (
-                <button
-                  className="flex items-center gap-1.5 border-t border-faint px-3 py-2.5 text-xs text-muted transition-colors hover:text-text"
-                  onClick={() => void importLogin()}
-                  disabled={busy}
-                >
-                  <Download size={12} />
-                  {t("providers.importLogin")}
-                </button>
+                </div>
               )}
-            </>
-          )}
-        </ProviderManagerCard>
+            </details>
+          </Section>
         )}
-
-        {/* ---- One model per agent (a fast reviewer, a strong main agent) ----
-             After Providers on purpose: those supply the models these rows pick
-             from, so a reader meets the supply before the assignment. */}
-        {section === "agents" && isTauri && <AgentModelsCard providers={providers} />}
 
         {/* ---- OpenCode: the server the app drives ---- */}
         {section === "agents" && (

@@ -86,25 +86,39 @@ pub fn acp_server_script(app: AppHandle) -> Option<String> {
     osd_core::gateway::acp_server_script(&env_of(&app))
 }
 
-#[tauri::command(async)]
-pub fn set_gateway_config(
+#[tauri::command]
+pub async fn set_gateway_config(
     app: AppHandle,
-    state: State<'_, GatewayState>,
     enabled: bool,
     lan: bool,
     mode: String,
     port: Option<u16>,
     terminal: bool,
 ) -> Result<GatewayStatus, String> {
-    osd_core::gateway::set_gateway_config(&env_of(&app), state.inner(), enabled, lan, mode, port, terminal)
+    use tauri::Manager;
+    let env = env_of(&app);
+    crate::run_blocking(move || {
+        osd_core::gateway::set_gateway_config(
+            &env,
+            app.state::<GatewayState>().inner(),
+            enabled,
+            lan,
+            mode,
+            port,
+            terminal,
+        )
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn regenerate_gateway_token(
-    app: AppHandle,
-    state: State<'_, GatewayState>,
-) -> Result<GatewayStatus, String> {
-    osd_core::gateway::regenerate_gateway_token(&env_of(&app), state.inner())
+#[tauri::command]
+pub async fn regenerate_gateway_token(app: AppHandle) -> Result<GatewayStatus, String> {
+    use tauri::Manager;
+    let env = env_of(&app);
+    crate::run_blocking(move || {
+        osd_core::gateway::regenerate_gateway_token(&env, app.state::<GatewayState>().inner())
+    })
+    .await
 }
 
 /// Web accounts (Settings › Remote access): names only — hashes never leave

@@ -83,10 +83,15 @@ pub fn delete_journal_key(app: AppHandle) -> Result<journal::JournalStatus, jour
     journal::delete_key(&crate::env_of(&app))
 }
 
-#[tauri::command(async)]
-pub fn journal_lookup(
+#[tauri::command]
+pub async fn journal_lookup(
     app: AppHandle,
     query: String,
 ) -> Result<journal::JournalInfo, journal::JournalError> {
-    journal::lookup(&crate::env_of(&app), &query)
+    let env = crate::env_of(&app);
+    tauri::async_runtime::spawn_blocking(move || journal::lookup(&env, &query))
+        .await
+        .map_err(|_| journal::JournalError {
+            code: journal::JournalErrorCode::Unavailable,
+        })?
 }

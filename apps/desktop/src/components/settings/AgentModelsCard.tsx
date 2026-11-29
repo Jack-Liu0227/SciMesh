@@ -1,31 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Loader2 } from "lucide-react";
-import type { ProviderInfo } from "@ai4s/sdk";
+import type { ModelSettingsClient, ProviderInfo } from "@ai4s/sdk";
 import { useRuntimeStore } from "@/lib/runtime";
 import { getAgentModels, getAgentVariants, setAgentModel, setAgentVariant } from "@/lib/tauri";
+import { MODEL_SETTINGS_CHANGED, refreshModelSelectionPolicy } from "@/lib/modelSettings";
+import { labelVariant, UTILITY_ROLES } from "@/lib/specialists";
 import { flattenModelOptions, selectableModelOptions, type ModelOption } from "./modelCatalog";
 import { Row, Section } from "./Section";
 import { chipCls } from "./inputCls";
 import { cn } from "@/lib/cn";
 
-/** Utility agents the runtime runs on its own behalf — titling a session,
- *  summarizing, compacting context. They do short mechanical work, so a fast
- *  model here is a pure win; they are listed separately from the agents the
- *  user talks to because they never appear in the composer.
- *
- *  Unlike those, they carry no description from the runtime, so the copy for
- *  what each one does lives here — a row labelled only `compaction` tells a
- *  reader nothing, however expert. */
-const UTILITY_AGENTS = ["title", "summary", "compaction"] as const;
-
-/** Reasoning-effort variant names are provider tokens (the same in every
- *  language), so they are title-cased in place rather than translated —
- *  matching the composer's effort slider. */
-function labelVariant(name: string): string {
-  if (name === "xhigh") return "X-High";
-  return name.charAt(0).toLocaleUpperCase() + name.slice(1);
-}
+const UTILITY_AGENTS = UTILITY_ROLES;
 
 /**
  * One model and one reasoning effort per agent (#63, #71). A reviewer or
@@ -34,7 +20,7 @@ function labelVariant(name: string): string {
  * sends, so a subagent's effort has to be pinned here. Anything left on
  * "default" follows the global model / the model's own default effort.
  */
-export function AgentModelsCard({ providers }: { providers: ProviderInfo[] }) {
+export function AgentModelsCard({ providers, settingsClient }: { providers: ProviderInfo[]; settingsClient?: ModelSettingsClient | null }) {
   const { t } = useTranslation(["settings", "common"]);
   const agents = useRuntimeStore((s) => s.agents);
   const defaultModel = useRuntimeStore((s) => s.defaultModel);
@@ -44,18 +30,42 @@ export function AgentModelsCard({ providers }: { providers: ProviderInfo[] }) {
 
   const [overrides, setOverrides] = useState<Record<string, string>>({});
   const [efforts, setEfforts] = useState<Record<string, string>>({});
+  const [providerFilterByAgent, setProviderFilterByAgent] = useState<Record<string, string>>({});
   const [busyAgent, setBusyAgent] = useState<string | null>(null);
+  const [revision, setRevision] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
   // Both come from the same config file; reconciliation below needs BOTH, since
   // an agent's effective model decides which efforts are legal.
   const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
-    void Promise.all([getAgentModels(), getAgentVariants()]).then(([models, variants]) => {
-      setOverrides(models);
-      setEfforts(variants);
-      setLoaded(true);
-    });
-  }, []);
+    let active = true;
+    const load = async () => {
+      try {
+        if (settingsClient) {
+          const state = await settingsClient.list();
+          if (!active) return;
+          setRevision(state.revision);
+          setOverrides(state.agentModels);
+          setEfforts(state.agentVariants);
+        } else {
+          const [models, variants] = await Promise.all([getAgentModels(), getAgentVariants()]);
+          if (!active) return;
+          setRevision(null);
+          setOverrides(models);
+          setEfforts(variants);
+        }
+        setLoaded(true);
+      } catch (e) { if (active) setError(e instanceof Error ? e.message : String(e)); }
+    };
+    void load();
+    const onExternalChange = () => { void load(); };
+    window.addEventListener(MODEL_SETTINGS_CHANGED, onExternalChange);
+    return () => {
+      active = false;
+      window.removeEventListener(MODEL_SETTINGS_CHANGED, onExternalChange);
+    };
+  }, [settingsClient, providers]);
 
   const options = useMemo(() => flattenModelOptions(providers), [providers]);
   const selectable = useMemo(() => selectableModelOptions(options), [options]);
@@ -65,9 +75,9 @@ export function AgentModelsCard({ providers }: { providers: ProviderInfo[] }) {
   // "Default (kimi-for-coding/kimi-for-coding-hi…" with the answer cut off.
   // The provider moves into the <optgroup> label, where it is said once.
   const byProvider = useMemo(() => {
-    const map = new Map<string, { name: string; models: ModelOption[] }>();
+    const map = new Map<string, { id: string; name: string; models: ModelOption[] }>();
     for (const option of selectable) {
-      const group = map.get(option.providerID) ?? { name: option.providerName, models: [] };
+      const group = map.get(option.providerID) ?? { id: option.providerID, name: option.providerName, models: [] };
       group.models.push(option);
       map.set(option.providerID, group);
     }
@@ -112,7 +122,7 @@ export function AgentModelsCard({ providers }: { providers: ProviderInfo[] }) {
   // keep one. A model absent from the catalog is left alone — that is a dangling
   // model, not a dropped level, and its effort is still meaningful if it returns.
   useEffect(() => {
-    if (!loaded || providers.length === 0) return;
+    if (settingsClient || !loaded || providers.length === 0) return;
     for (const [agent, effort] of Object.entries(efforts)) {
       if (!effort) continue;
       const known = variantsByKey.get(overrides[agent] ?? defaultModel ?? "");
@@ -124,49 +134,69 @@ export function AgentModelsCard({ providers }: { providers: ProviderInfo[] }) {
         return next;
       });
     }
-  }, [loaded, providers, efforts, overrides, defaultModel, variantsByKey]);
+  }, [settingsClient, loaded, providers, efforts, overrides, defaultModel, variantsByKey]);
 
   const choose = async (agent: string, model: string) => {
     setBusyAgent(agent);
+    setError(null);
     // Agents are constructed when the sidecar loads its config, so this restarts
     // it — done inside reloadRuntimeConfig so the surface survives the gap.
-    await reloadRuntimeConfig(async () => {
-      await setAgentModel(agent, model);
-      // A pinned effort belongs to the model it was chosen for: the new model
-      // may not offer that level at all, and OpenCode would reject the turn.
-      // Drop it rather than leave a setting that cannot be honoured.
-      const kept = variantsByKey.get(model || defaultModel || "") ?? [];
-      const effort = efforts[agent];
-      if (effort && !kept.includes(effort)) {
-        await setAgentVariant(agent, "");
-        setEfforts((prev) => {
+    try {
+      await reloadRuntimeConfig(async () => {
+        if (settingsClient) {
+          const expectedRevision = revision ?? (await settingsClient.list()).revision;
+          const next = await settingsClient.save({ expectedRevision, change: { kind: "setAgent", agentId: agent, model: model || null } });
+          setRevision(next.revision);
+          setOverrides(next.agentModels);
+          setEfforts(next.agentVariants);
+          await refreshModelSelectionPolicy();
+          return;
+        }
+        await setAgentModel(agent, model);
+        const kept = variantsByKey.get(model || defaultModel || "") ?? [];
+        const effort = efforts[agent];
+        if (effort && !kept.includes(effort)) {
+          await setAgentVariant(agent, "");
+          setEfforts((prev) => {
+            const next = { ...prev };
+            delete next[agent];
+            return next;
+          });
+        }
+        setOverrides((prev) => {
           const next = { ...prev };
-          delete next[agent];
+          if (model) next[agent] = model;
+          else delete next[agent];
           return next;
         });
-      }
-      setOverrides((prev) => {
-        const next = { ...prev };
-        if (model) next[agent] = model;
-        else delete next[agent];
-        return next;
       });
-    });
-    setBusyAgent(null);
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusyAgent(null); }
   };
 
   const chooseEffort = async (agent: string, variant: string) => {
     setBusyAgent(agent);
-    await reloadRuntimeConfig(async () => {
-      await setAgentVariant(agent, variant);
-      setEfforts((prev) => {
-        const next = { ...prev };
-        if (variant) next[agent] = variant;
-        else delete next[agent];
-        return next;
+    setError(null);
+    try {
+      await reloadRuntimeConfig(async () => {
+        if (settingsClient) {
+          const expectedRevision = revision ?? (await settingsClient.list()).revision;
+          const next = await settingsClient.save({ expectedRevision, change: { kind: "setAgentVariant", agentId: agent, variant: variant || null } });
+          setRevision(next.revision);
+          setEfforts(next.agentVariants);
+          await refreshModelSelectionPolicy();
+          return;
+        }
+        await setAgentVariant(agent, variant);
+        setEfforts((prev) => {
+          const next = { ...prev };
+          if (variant) next[agent] = variant;
+          else delete next[agent];
+          return next;
+        });
       });
-    });
-    setBusyAgent(null);
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusyAgent(null); }
   };
 
   const anyBusy = busyAgent !== null;
@@ -175,19 +205,52 @@ export function AgentModelsCard({ providers }: { providers: ProviderInfo[] }) {
   const agentRow = (agent: { name: string; description: string }, utility: boolean) => {
     const variants = variantsFor(agent.name);
     const pinned = overrides[agent.name];
-    const retired = pinned ? options.find((o) => o.key === pinned && !o.available) : undefined;
+    const retired = pinned ? options.find((o) => o.key === pinned && (!o.available || o.userEnabled === false)) : undefined;
+    const activeProviderFilter = providerFilterByAgent[agent.name] ?? "";
+    const filteredGroups = activeProviderFilter
+      ? byProvider.filter((group) => group.id === activeProviderFilter)
+      : byProvider;
+    const chooseProvider = (nextProviderId: string) => {
+      setProviderFilterByAgent((prev) => ({ ...prev, [agent.name]: nextProviderId }));
+      if (nextProviderId) {
+        const group = byProvider.find((item) => item.id === nextProviderId);
+        if (group && group.models.length > 0 && (!pinned || !pinned.startsWith(`${nextProviderId}/`))) {
+          void choose(agent.name, group.models[0].key);
+        }
+      }
+    };
     return (
       <Row
         key={agent.name}
         title={agent.name}
         hint={agent.description || (utility ? utilityHint(t, agent.name) : undefined)}
         control={
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex shrink-0 flex-wrap items-center gap-1">
             {busyAgent === agent.name && <Loader2 size={13} className="animate-spin text-muted" />}
+            {byProvider.length > 1 && (
+              <select
+                value={activeProviderFilter}
+                disabled={anyBusy}
+                onChange={(e) => chooseProvider(e.target.value)}
+                aria-label={t("agentModels.providerFor", { agent: agent.name })}
+                className={chipCls("max-w-[9rem] pr-1 text-muted disabled:opacity-50")}
+              >
+                <option value="">{t("agentModels.allProviders")}</option>
+                {byProvider.map((group) => (
+                  <option key={group.id} value={group.id}>{group.name}</option>
+                ))}
+              </select>
+            )}
             <select
               value={pinned ?? ""}
               disabled={anyBusy}
-              onChange={(e) => void choose(agent.name, e.target.value)}
+              onChange={(e) => {
+                const nextModel = e.target.value;
+                if (!nextModel) {
+                  setProviderFilterByAgent((prev) => ({ ...prev, [agent.name]: "" }));
+                }
+                void choose(agent.name, nextModel);
+              }}
               aria-label={t("agentModels.modelFor", { agent: agent.name })}
               className={chipCls("max-w-[13rem] pr-1 disabled:opacity-50")}
             >
@@ -201,10 +264,10 @@ export function AgentModelsCard({ providers }: { providers: ProviderInfo[] }) {
                   still pins a dead model. */}
               {retired && (
                 <option value={retired.key}>
-                  {t("agentModels.retiredOption", { model: retired.modelName })}
+                  {retired.userEnabled === false ? t("modelConfig.disabledOption", { model: retired.modelName }) : t("agentModels.retiredOption", { model: retired.modelName })}
                 </option>
               )}
-              {byProvider.map((group) => (
+              {filteredGroups.map((group) => (
                 <optgroup key={group.name} label={group.name}>
                   {group.models.map((o) => (
                     <option key={o.key} value={o.key}>
@@ -216,7 +279,7 @@ export function AgentModelsCard({ providers }: { providers: ProviderInfo[] }) {
             </select>
             {/* Effort only exists for models that expose reasoning levels; for
                 the rest there is nothing to choose, so nothing shows. */}
-            {variants.length > 0 && (
+            {(variants.length > 0 || Boolean(efforts[agent.name])) && (
               <select
                 value={efforts[agent.name] ?? ""}
                 disabled={anyBusy}
@@ -225,6 +288,7 @@ export function AgentModelsCard({ providers }: { providers: ProviderInfo[] }) {
                 className={chipCls("pr-1 text-muted disabled:opacity-50")}
               >
                 <option value="">{t("agentModels.defaultEffort")}</option>
+                {efforts[agent.name] && !variants.includes(efforts[agent.name]) && <option value={efforts[agent.name]}>{t("modelConfig.unavailableVariant", { variant: efforts[agent.name] })}</option>}
                 {variants.map((v) => (
                   <option key={v} value={v}>
                     {labelVariant(v)}
@@ -240,6 +304,7 @@ export function AgentModelsCard({ providers }: { providers: ProviderInfo[] }) {
 
   return (
     <Section title={t("agentModels.title")} hint={t("agentModels.hint")} flush>
+      {error && <p role="alert" className="break-words px-4 py-3 text-xs text-error">{error}</p>}
       {selectable.length === 0 ? (
         <p className="px-4 py-3 text-[13px] text-muted">{t("agentModels.noModels")}</p>
       ) : (

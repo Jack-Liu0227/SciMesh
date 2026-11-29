@@ -3,9 +3,11 @@ import { AppShell } from "./layout/AppShell";
 import { SessionPage } from "./routes/SessionPage";
 import { LiveSessionPage } from "./routes/LiveSessionPage";
 import { SkillsPage } from "./routes/SkillsPage";
+import { SpecialistDetailPage } from "./routes/SpecialistDetailPage";
 import { NotebooksPage } from "./routes/NotebooksPage";
 import { FilesPage } from "./routes/FilesPage";
 import { RunsPage } from "./routes/RunsPage";
+import { WorkflowsPage } from "./routes/WorkflowsPage";
 import { ProjectsPage } from "./routes/ProjectsPage";
 import { HistoryPage } from "./routes/HistoryPage";
 import { SettingsPage } from "./routes/SettingsPage";
@@ -21,9 +23,12 @@ export const routes: RouteObject[] = [
       { path: "live/:sessionId", element: <LiveSessionPage /> },
       { path: "example/:sessionId", element: <SessionPage /> },
       { path: "skills", element: <SkillsPage /> },
+      { path: "skills/specialists/new", element: <SpecialistDetailPage /> },
+      { path: "skills/specialists/:specialistId", element: <SpecialistDetailPage /> },
       { path: "notebooks", element: <NotebooksPage /> },
       { path: "files", element: <FilesPage /> },
       { path: "runs", element: <RunsPage /> },
+      { path: "workflows", element: <WorkflowsPage /> },
       { path: "projects", element: <ProjectsPage /> },
       { path: "history", element: <HistoryPage /> },
       { path: "settings", element: <SettingsPage /> },

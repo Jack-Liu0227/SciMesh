@@ -2,7 +2,7 @@
 // app still runs in `pnpm dev`; in the packaged desktop app they invoke Rust commands.
 
 import { isGatewayWeb, gatewayGet, gatewayPost, signedInAccount } from "./webMode";
-import type { Specialist } from "./specialists";
+import type { AgentRoleConfig, Specialist } from "./specialists";
 
 export const isTauri =
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -169,15 +169,24 @@ export async function discardWorkspaceFile(name: string): Promise<void> {
   await invoke("discard_workspace_file", { name });
 }
 
-/**
- * Explicitly import the user's OpenCode CLI login into the app's runtime
- * (desktop only). Returns false when there is no login to import; the
- * runtime applies the credentials at once.
- */
-export async function importOpenCodeLogin(): Promise<boolean> {
-  if (!isTauri) return false;
+export interface OpenCodeImportReport {
+  changed: boolean;
+  providersImported: number;
+  modelsImported: number;
+  credentialsImported: number;
+  defaultModelImported: boolean;
+  sources: { kind: string; path: string }[];
+  searchedLocations: string[];
+  conflicts: { providerId: string | null; field: string }[];
+  skipped: { source: string; reason: string }[];
+  runtimeRestarted: boolean;
+}
+
+/** Explicitly import native CLI model configuration into the app-private profile. */
+export async function importOpenCodeLogin(): Promise<OpenCodeImportReport> {
+  if (!isTauri) throw new Error("OpenCode CLI import requires the desktop app");
   const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<boolean>("import_opencode_login");
+  return invoke<OpenCodeImportReport>("import_opencode_login");
 }
 
 /** How agent actions get approved — the composer's Codex-style switch.
@@ -873,6 +882,28 @@ export async function deleteSpecialist(id: string): Promise<void> {
   if (!isTauri) throw new Error("not running in the desktop app");
   const { invoke } = await import("@tauri-apps/api/core");
   await invoke("delete_specialist", { id });
+}
+
+/** Read full configuration (model, reasoning effort, description, instructions,
+ *  skills, connectors) for any OpenCode role or specialist. */
+export async function getAgentRoleConfig(id: string): Promise<AgentRoleConfig> {
+  if (!isTauri) throw new Error("not running in the desktop app");
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<AgentRoleConfig>("get_agent_role_config", { id });
+}
+
+/** Save configuration for any OpenCode role or specialist. Restarts the sidecar. */
+export async function saveAgentRoleConfig(config: AgentRoleConfig): Promise<void> {
+  if (!isTauri) throw new Error("not running in the desktop app");
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("save_agent_role_config", { config });
+}
+
+/** Reset overrides for a built-in/bundled OpenCode role back to defaults. */
+export async function resetAgentRoleConfig(id: string): Promise<void> {
+  if (!isTauri) throw new Error("not running in the desktop app");
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("reset_agent_role_config", { id });
 }
 
 /** Skill names already in the active workspace's `.agents/skills/`. */

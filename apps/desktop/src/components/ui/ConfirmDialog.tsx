@@ -66,8 +66,8 @@ export function ConfirmDialog({
         className="w-[360px] max-w-[calc(100%-2rem)] rounded-card border border-border bg-surface p-4 shadow-card"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="text-sm font-medium text-text">{title}</div>
-        <p className="mt-1.5 text-sm text-muted">{body}</p>
+        <div className="break-words text-sm font-medium text-text">{title}</div>
+        <p className="mt-1.5 break-words text-sm text-muted">{body}</p>
         {/* Destructive action on the left, Cancel on the right and focused by
             default — so the safe choice is where the primary button usually
             sits and Enter/Space never triggers the destructive one. */}

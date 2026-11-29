@@ -171,7 +171,7 @@ function fakeAgent() {
           messageId: "a1",
           content: { type: "text", text: "Two files." },
         });
-        push({ jsonrpc: "2.0", id: msg.id, result: {} });
+        push({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [MODEL_OPTION] } });
       }
       if (msg.method === "session/prompt") {
         // A turn: two deltas, then the prompt's own response ends it.
@@ -293,6 +293,8 @@ async function freshStore(defaultAgent: string | null, sessions?: Record<string,
   return runtime;
 }
 
+const LIVE = { "acp-session-1": { agentId: "acp-1", title: "Recorded run", directory: "/ws/project" } };
+
 const PAST = { "acp-past-1": { agentId: "acp-1", title: "Yesterday's run", directory: "/ws/older-project" } };
 
 describe("ACP conversations beside OpenCode", () => {
@@ -312,41 +314,20 @@ describe("ACP conversations beside OpenCode", () => {
     expect(mocks.started).toEqual([]);
   });
 
-  it("runs a draft set to an agent on that agent, and records the conversation as its", async () => {
+  it("rejects a new ACP draft selection without changing legacy configuration", async () => {
     const { useRuntimeStore, draftKeyFor } = await freshStore(null);
-    const draft = draftKeyFor("leaf-1");
-    useRuntimeStore.getState().setDraftRuntime(draft, "acp-1");
-    const sid = await useRuntimeStore.getState().sendPrompt("Summarize the data", undefined, draft);
-
-    expect(sid).toBe("acp-session-1");
-    expect(mocks.started).toEqual([
-      { agentId: "acp-1", command: "npx", args: ["-y", "@agentclientprotocol/codex-acp"] },
-    ]);
-    // OpenCode created nothing and was sent nothing.
-    expect(mocks.oc.filter((c) => c.method === "createSession" || c.method === "sendPrompt")).toEqual([]);
-    const created = mocks.agent?.sent.find((m) => m.method === "session/new");
-    // The session is created in the draft's own dated folder.
-    expect(created?.params).toEqual({ cwd: mocks.workspace, mcpServers: [] });
-    expect(mocks.workspace).toMatch(/^\/ws\/\d{4}-/);
-    const blocks = useRuntimeStore.getState().threads[sid!]?.blocks ?? [];
-    expect(blocks[0]).toMatchObject({ kind: "user", text: "Summarize the data" });
-    // Deltas accumulate into one assistant block.
-    expect(blocks.some((b) => b.kind === "agent" && b.markdown === "Half an answer.")).toBe(true);
-    expect(useRuntimeStore.getState().runningSessions[sid!]).toBeUndefined();
-    // Recorded, so it survives a restart and stays listed beside OpenCode's.
-    expect(JSON.parse(window.localStorage.getItem("ai4s.acp.sessions.v1")!)[sid!]).toMatchObject({
-      agentId: "acp-1",
-      directory: mocks.workspace,
-    });
-    await useRuntimeStore.getState().refreshSessions();
-    const ids = useRuntimeStore.getState().sessions.map((m) => m.id);
-    expect(ids).toEqual(expect.arrayContaining(["ses_oc", sid!]));
+    expect(() => useRuntimeStore.getState().setDraftRuntime(draftKeyFor("leaf-1"), "acp-1")).toThrow("bundled OpenCode");
+    expect(mocks.started).toEqual([]);
+    expect(JSON.parse(window.localStorage.getItem("ai4s.acp.agents.v1")!)).toEqual([CODEX]);
   });
 
-  it("starts a draft with no pick on the default agent from Settings", async () => {
+  it("starts a new draft on OpenCode while preserving the saved legacy default", async () => {
     const { useRuntimeStore, draftKeyFor } = await freshStore("acp-1");
     const sid = await useRuntimeStore.getState().sendPrompt("Hello", undefined, draftKeyFor("leaf-1"));
-    expect(sid).toBe("acp-session-1");
+    expect(sid).toBe("ses_oc_new");
+    expect(mocks.started).toEqual([]);
+    expect(useRuntimeStore.getState().defaultRuntime).toBeNull();
+    expect(window.localStorage.getItem("ai4s.acp.active.v1")).toBe("acp-1");
   });
 
   it("keeps a draft set to OpenCode on OpenCode, whatever the default", async () => {
@@ -391,8 +372,9 @@ describe("ACP conversations beside OpenCode", () => {
   });
 
   it("keeps one agent process across workspace moves", async () => {
-    const { useRuntimeStore, draftKeyFor } = await freshStore("acp-1");
-    await useRuntimeStore.getState().sendPrompt("Summarize the data", undefined, draftKeyFor("leaf-1"));
+    const { useRuntimeStore } = await freshStore(null, LIVE);
+    await useRuntimeStore.getState().openSession("acp-session-1");
+    await useRuntimeStore.getState().sendPrompt("Summarize the data", "acp-session-1");
     await useRuntimeStore.getState().switchWorkspace({ path: "/ws/other-project" });
     await useRuntimeStore.getState().sendPrompt("And again", "acp-session-1");
 
@@ -403,9 +385,9 @@ describe("ACP conversations beside OpenCode", () => {
   });
 
   it("offers the agent's own selectors, and sets them through the agent", async () => {
-    const { useRuntimeStore, draftKeyFor } = await freshStore("acp-1");
-    const sid = (await useRuntimeStore.getState().sendPrompt("Summarize", undefined, draftKeyFor("leaf-1")))!;
-    expect(useRuntimeStore.getState().acpConfigOptions[sid]).toEqual([MODEL_OPTION]);
+    const { useRuntimeStore } = await freshStore(null, LIVE);
+    await useRuntimeStore.getState().openSession("acp-session-1");
+    const sid = "acp-session-1";
 
     await useRuntimeStore.getState().setAcpConfigOption(sid, "model", "gpt-5.6-sol[high]");
     const sent = mocks.agent?.sent.find((m) => m.method === "session/set_config_option");
@@ -413,22 +395,16 @@ describe("ACP conversations beside OpenCode", () => {
     expect(useRuntimeStore.getState().acpConfigOptions[sid]?.[0].currentValue).toBe("gpt-5.6-sol[high]");
   });
 
-  it("remembers an agent's selectors, and applies a new conversation's pick before its first turn", async () => {
-    const { useRuntimeStore, draftKeyFor } = await freshStore("acp-1");
-    await useRuntimeStore.getState().sendPrompt("First", undefined, draftKeyFor("leaf-1"));
-    // Learned from the first session, kept for the next new conversation.
-    expect(useRuntimeStore.getState().acpAgentOptions["acp-1"]).toEqual([MODEL_OPTION]);
-    expect(JSON.parse(window.localStorage.getItem("ai4s.acp.options.v1")!)["acp-1"]).toEqual([MODEL_OPTION]);
-
-    const draft = draftKeyFor("leaf-2");
-    useRuntimeStore.getState().setDraftAcpOption(draft, "model", "gpt-5.6-sol[high]");
+  it("remembers a historical agent's selectors without applying them to an OpenCode draft", async () => {
+    const { useRuntimeStore, draftKeyFor } = await freshStore(null, LIVE);
+    await useRuntimeStore.getState().openSession("acp-session-1");
+    await useRuntimeStore.getState().setAcpConfigOption("acp-session-1", "model", "gpt-5.6-sol[high]");
+    expect(useRuntimeStore.getState().acpAgentOptions["acp-1"][0].currentValue).toBe("gpt-5.6-sol[high]");
+    expect(JSON.parse(window.localStorage.getItem("ai4s.acp.options.v1")!)["acp-1"][0].currentValue).toBe("gpt-5.6-sol[high]");
     const before = mocks.agent!.sent.length;
-    await useRuntimeStore.getState().sendPrompt("Second", undefined, draft);
-    const methods = mocks.agent!.sent.slice(before).map((m) => m.method);
-    // Set on the new session, and before the prompt, so the first turn runs on it.
-    expect(methods.indexOf("session/set_config_option")).toBeGreaterThan(methods.indexOf("session/new"));
-    expect(methods.indexOf("session/set_config_option")).toBeLessThan(methods.indexOf("session/prompt"));
-    expect(useRuntimeStore.getState().draftAcpPicks[draft]).toBeUndefined();
+    const sid = await useRuntimeStore.getState().sendPrompt("New work", undefined, draftKeyFor("leaf-2"));
+    expect(sid).toBe("ses_oc_new");
+    expect(mocks.agent!.sent.slice(before).some((message) => ["session/new", "session/prompt", "session/set_config_option"].includes(String(message.method)))).toBe(false);
   });
 
   it("reads an agent's selectors before its first conversation, and leaves no session behind", async () => {
@@ -454,7 +430,7 @@ describe("ACP conversations beside OpenCode", () => {
   it("drops a draft's picks when it switches agent", async () => {
     const { useRuntimeStore, draftKeyFor } = await freshStore(null);
     const draft = draftKeyFor("leaf-1");
-    useRuntimeStore.getState().setDraftRuntime(draft, "acp-1");
+    useRuntimeStore.setState({ draftRuntimes: { [draft]: "acp-1" } });
     useRuntimeStore.getState().setDraftAcpOption(draft, "model", "x");
     useRuntimeStore.getState().setDraftRuntime(draft, null);
     expect(useRuntimeStore.getState().draftAcpPicks[draft]).toBeUndefined();
@@ -465,9 +441,9 @@ describe("ACP conversations beside OpenCode", () => {
       { name: "pubmed", config: { type: "local", command: ["/opt/app/bin/uvx", "science-mcp"] } },
       { name: "off", config: { type: "local", command: ["/opt/app/bin/other"], enabled: false } },
     ];
-    const { useRuntimeStore, draftKeyFor } = await freshStore("acp-1");
-    await useRuntimeStore.getState().sendPrompt("Search PubMed", undefined, draftKeyFor("leaf-1"));
-    const created = mocks.agent?.sent.find((m) => m.method === "session/new");
+    const { useRuntimeStore } = await freshStore(null, LIVE);
+    await useRuntimeStore.getState().openSession("acp-session-1");
+    const created = mocks.agent?.sent.find((m) => m.method === "session/load");
     expect((created?.params as { mcpServers: unknown }).mcpServers).toEqual([
       { name: "pubmed", command: "/opt/app/bin/uvx", args: ["science-mcp"], env: [] },
     ]);
@@ -475,9 +451,9 @@ describe("ACP conversations beside OpenCode", () => {
 
   it("reports an agent that would not start, and leaves OpenCode connected", async () => {
     mocks.failStart = true;
-    const { useRuntimeStore, draftKeyFor } = await freshStore("acp-1");
-    const sid = await useRuntimeStore.getState().sendPrompt("Hello", undefined, draftKeyFor("leaf-1"));
-    expect(sid).toBeNull();
+    const { useRuntimeStore } = await freshStore(null, LIVE);
+    const sid = await useRuntimeStore.getState().sendPrompt("Hello", "acp-session-1");
+    expect(sid).toBe("acp-session-1");
     const s = useRuntimeStore.getState();
     expect(JSON.stringify({ error: s.error, threads: s.threads })).toMatch(/could not start npx/);
     expect(s.status).toBe("ready");

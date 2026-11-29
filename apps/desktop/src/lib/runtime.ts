@@ -68,9 +68,9 @@ import {
 } from "./tauri";
 import { isGatewayWeb, gatewayToken, gatewayOrigin, setSignedInAccount } from "./webMode";
 import { configStore } from "./configStore";
+import { disabledProviderKeys, ensureModelEnabled, getModelSettingsClient, readDisabledModelKeys } from "./modelSettings";
 import { followEvents } from "./gatewayMux";
 import {
-  activeAcpAgent,
   loadAcpAgents,
   loadAcpSessions,
   saveAcpAgentOptions,
@@ -78,10 +78,9 @@ import {
   saveAcpAgentCommands,
   saveAcpSessions,
   loadAcpAgentOptions,
-  setActiveAcpAgentId,
   type AcpSessionRecord,
 } from "./acpAgents";
-import { accountKindOf, splitAgentId, withDefaultAccount } from "./agentAccounts";
+import { accountKindOf, splitAgentId } from "./agentAccounts";
 import { acpTransport } from "./acpTransport";
 import { hasParkedDraft } from "./composerStash";
 import { isWithin, samePath } from "./workspacePath";
@@ -101,6 +100,7 @@ import {
   REVIEWER_AGENT,
   autoReviewPrompt,
   isMutatingTool,
+  isHostOwnedSession,
   shouldAutoReview,
 } from "./autoReview";
 import { isGoalInjectedPrompt } from "./goalPrompts";
@@ -126,7 +126,6 @@ import {
   upsertCoalesced,
   type CoalescedEntry,
 } from "./streamCoalesce";
-import { fallbackDefaultModel } from "@/components/settings/modelCatalog";
 import { listProvidersWithAvailability, ZEN_PROVIDER_ID } from "./zenModels";
 import { toast } from "@/lib/toast";
 import i18n from "@/i18n";
@@ -708,9 +707,6 @@ let openSessionSeq = 0;
  *  Remember the choice briefly so the self-heal won't fight it during that
  *  window; a model that is GENUINELY gone still heals once the window lapses,
  *  and the send-time "model not found" error covers the gap meanwhile. */
-let lastSwitchModel: string | null = null;
-let lastSwitchAt = 0;
-const SWITCH_HEAL_GRACE_MS = 15_000;
 /** React StrictMode mounts effects twice in development. Share the same boot
  *  promise so duplicate AppShell effects cannot start dueling connect loops. */
 let bootstrapInFlight: Promise<void> | null = null;
@@ -917,21 +913,14 @@ function clientForSession(get: StoreGet, sid: string): AgentRuntime | null {
   return client;
 }
 
-/**
- * The ACP agent a conversation (or a draft) runs on, or null for OpenCode.
- *
- * A draft follows its own pick, else the default from Settings; a session
- * follows its record. The composer and the send path both ask this, so what
- * the composer shows is what the first message runs on.
- */
+/** Existing ACP sessions retain ownership; every new draft uses OpenCode. */
 export function acpAgentFor(
   s: Pick<RuntimeState, "acpSessions" | "draftRuntimes" | "defaultRuntime">,
   key: string,
 ): string | null {
   if (!isDraftKey(key)) return s.acpSessions[key]?.agentId ?? null;
-  if (key in s.draftRuntimes) return s.draftRuntimes[key];
   // The default agent runs as the account chosen for it in Settings → Agents.
-  return s.defaultRuntime && withDefaultAccount(s.defaultRuntime);
+  return null;
 }
 
 /**
@@ -1253,15 +1242,12 @@ export function openDraftScreen(projectId: string, path?: string): string {
  * is: a Screen with nothing in it is never what the user wanted.
  */
 export async function startSessionScreen(projectId: string, agentId?: string): Promise<void> {
+  if (agentId) throw new Error("New conversations use the bundled OpenCode runtime.");
   const runtime = useRuntimeStore.getState();
   const project = runtime.projects.find((p) => p.id === projectId);
-  // An explicit `agentId` is stored with its current default account baked in.
-  // Without one the entry is CLEARED so the draft follows the live default
-  // agent+account — a reused blank draft may hold a stale pick from an earlier
-  // `startSessionScreen`, and clearing it lets `acpAgentFor` fall through to
-  // the current default + the account chosen for it in Settings → Agents.
+  // Clear a reused draft's obsolete runtime pick without rewriting session history.
   const aim = (leafId: string) =>
-    runtime.setDraftRuntime(draftKeyFor(leafId), agentId ? withDefaultAccount(agentId) : undefined);
+    runtime.setDraftRuntime(draftKeyFor(leafId), undefined);
   if (!project) {
     aim(openDraftScreen(DEFAULT_PROJECT));
     runtime.startDraft();
@@ -2632,8 +2618,8 @@ function drainReviewQueue(set: StoreSet, get: StoreGet): void {
  * has to be released if the interrupted turn WAS the review.
  */
 /** Fire the optional turn-completion notification (Settings → turn notify).
- *  Called from onTurnIdle BEFORE its early returns, so it also fires for
- *  users whose turn goes down the auto-review path. Distinguishes the three
+ *  Called after onTurnIdle resolves session ownership, including when the
+ *  user's turn qualifies for auto-review. Distinguishes the three
  *  outcomes via the markers the event handler keeps: interruptedSessions
  *  (user Stop) and erroredSessions (a real provider/runtime error).
  *
@@ -2651,9 +2637,10 @@ function drainReviewQueue(set: StoreSet, get: StoreGet): void {
  *  Deliberately silent for: background reviews (a second hidden turn the user
  *  did not send — notifying on those would be noise), and subagent turns
  *  (their settlement is part of the parent turn the user is watching). */
-function notifyTurnSettled(get: StoreGet, sid: string): void {
+function notifyTurnSettled(get: StoreGet, sid: string, session: SessionMeta): void {
   if (!isTauri) return;
   if (!get().turnNotify) return;
+  if (isHostOwnedSession(session)) return;
   if (get().backgroundReviews[sid] === "running" || get().backgroundReviews[sid] === "queued") return;
   if (get().sessionParents[sid]) return;
   if (notifiedSettledSessions.has(sid)) return;
@@ -2663,7 +2650,22 @@ function notifyTurnSettled(get: StoreGet, sid: string): void {
       ? i18n.t("pages:notify.failedTitle")
       : i18n.t("pages:notify.completeTitle");
   remember(notifiedSettledSessions, sid);
-  void notifyTurnComplete({ title, body: sessionTitleFor(get, sid) });
+  void notifyTurnComplete({ title, body: session.title || sid });
+}
+
+/** A host-created turn can settle before refreshSessions has loaded its row.
+ *  Resolve that missing ownership from the runtime before starting paid work or
+ *  emitting a native completion notification. Unknown ownership has no effects. */
+function withSettledSession(get: StoreGet, sid: string, effect: (session: SessionMeta) => void): void {
+  const known = get().sessions.find(session => session.id === sid);
+  if (known) { effect(known); return; }
+  const runtime = clientForSession(get, sid);
+  if (!runtime?.getSessionMeta) return;
+  void runtime.getSessionMeta(sid).then(session => {
+    if (session.id === sid && clientForSession(get, sid) === runtime) effect(session);
+  }).catch(error => {
+    void logDebug(`settled session ownership unavailable: ${error instanceof Error ? error.message : String(error)}`);
+  });
 }
 
 /** The session's own title for a notification body, falling back to its id. */
@@ -2677,7 +2679,6 @@ function onTurnIdle(set: StoreSet, get: StoreGet, sid: string, reviewable: boole
   // with auto-review on, the normal turn takes one of them, so scheduling at
   // the end of this function meant sync never ran for those users at all.
   scheduleConversationSync(get);
-  notifyTurnSettled(get, sid);
   // The turn is over — the stall guard's silence clock and repetition counter
   // have nothing left to watch, and a standing warning is stale.
   stallTurnSettled(sid);
@@ -2697,34 +2698,38 @@ function onTurnIdle(set: StoreSet, get: StoreGet, sid: string, reviewable: boole
   const owed = reviewable ? dequeueReview(sid) : null;
   const changedFiles = reviewable && (dirty || owed !== null);
   const scope = [...new Set([...paths, ...(owed ?? [])])];
-  const s = get();
-  if (
-    reviewable &&
-    // The reviewer is an OpenCode agent working in a fork; an ACP agent's
-    // conversation has neither.
-    !s.acpSessions[sid] &&
-    shouldAutoReview({
-      enabled: s.autoReview,
-      changedFiles,
-      wasReview: false,
-      isSubagent: !!s.sessionParents[sid],
-      hasReviewer: s.agents.some((a) => a.name === REVIEWER_AGENT),
-    })
-  ) {
-    // The queue is the SET of sessions owed a review, so an id already waiting
-    // must not be added twice: each duplicate survives the drain that started
-    // its review and becomes a second, redundant paid review of the same state.
-    if (reviewInFlight) {
-      if (!reviewQueue.includes(sid)) reviewQueue.push(sid);
-      mergePaths(queuedReviewPaths, sid, scope);
-      set((state) => ({
-        backgroundReviews: state.backgroundReviews[sid]
-          ? state.backgroundReviews
-          : { ...state.backgroundReviews, [sid]: "queued" },
-      }));
-    } else void startAutoReview(set, get, sid, scope);
-    return;
-  }
+  if ((!isTauri || !get().turnNotify) && (!changedFiles || !get().autoReview)) return;
+  withSettledSession(get, sid, session => {
+    notifyTurnSettled(get, sid, session);
+    const s = get();
+    if (
+      reviewable &&
+      // The reviewer is an OpenCode agent working in a fork; an ACP agent's
+      // conversation has neither.
+      !s.acpSessions[sid] &&
+      shouldAutoReview({
+        enabled: s.autoReview,
+        changedFiles,
+        wasReview: false,
+        isSubagent: !!s.sessionParents[sid],
+        isHostOwned: isHostOwnedSession(session),
+        hasReviewer: s.agents.some((a) => a.name === REVIEWER_AGENT),
+      })
+    ) {
+      // The queue is the SET of sessions owed a review, so an id already waiting
+      // must not be added twice: each duplicate survives the drain that started
+      // its review and becomes a second, redundant paid review of the same state.
+      if (reviewInFlight) {
+        if (!reviewQueue.includes(sid)) reviewQueue.push(sid);
+        mergePaths(queuedReviewPaths, sid, scope);
+        set((state) => ({
+          backgroundReviews: state.backgroundReviews[sid]
+            ? state.backgroundReviews
+            : { ...state.backgroundReviews, [sid]: "queued" },
+        }));
+      } else void startAutoReview(set, get, sid, scope);
+    }
+  });
 }
 
 /** Mirror conversations out once a turn has settled (#124). Debounced and
@@ -2978,7 +2983,8 @@ export const useRuntimeStore = create<RuntimeState>((set, get) => ({
   serverUrl: initialUrl(),
   acpSessions: loadAcpSessions(),
   draftRuntimes: {},
-  setDraftRuntime: (draftKey, agentId) =>
+  setDraftRuntime: (draftKey, agentId) => {
+    if (agentId) throw new Error("New conversations use the bundled OpenCode runtime.");
     set((s) => {
       // Picks belong to the agent they were made for.
       const draftAcpPicks = { ...s.draftAcpPicks };
@@ -2991,7 +2997,8 @@ export const useRuntimeStore = create<RuntimeState>((set, get) => ({
         return { draftRuntimes, draftAcpPicks };
       }
       return { draftRuntimes: { ...s.draftRuntimes, [draftKey]: agentId }, draftAcpPicks };
-    }),
+    });
+  },
   acpAgentOptions: loadAcpAgentOptions(),
   acpAgentCommands: loadAcpAgentCommands(),
   acpOptionsProbe: {},
@@ -3025,11 +3032,11 @@ export const useRuntimeStore = create<RuntimeState>((set, get) => ({
         [draftKey]: { ...s.draftAcpPicks[draftKey], [configId]: value },
       },
     })),
-  // A saved default naming an agent no longer configured is OpenCode.
-  defaultRuntime: activeAcpAgent()?.id ?? null,
+  // Preserve the legacy stored selection while using OpenCode for new work.
+  defaultRuntime: null,
   setDefaultRuntime: (agentId) => {
-    setActiveAcpAgentId(agentId);
-    set({ defaultRuntime: agentId });
+    if (agentId) throw new Error("New conversations use the bundled OpenCode runtime.");
+    set({ defaultRuntime: null });
   },
   adoptAcpSession: async (agentId, sessionId, directory) => {
     // The folder matters beyond grouping: Claude Code files a session under the
@@ -3424,7 +3431,7 @@ export const useRuntimeStore = create<RuntimeState>((set, get) => ({
     const run = (async () => {
     void get().refreshAgentModels();
     try {
-      const [firstSkills, agents, defaultModel, commands, providers] = await Promise.all([
+      const [firstSkills, agents, defaultModel, commands, catalogProviders, disabledModels] = await Promise.all([
         client.listSkills(),
         client.listAgents(),
         client.getDefaultModel().catch(() => null),
@@ -3434,7 +3441,11 @@ export const useRuntimeStore = create<RuntimeState>((set, get) => ({
         opencodeClient
           ? listProvidersWithAvailability(opencodeClient).catch(() => [])
           : Promise.resolve([]),
+        readDisabledModelKeys().catch(() => []),
       ]);
+      const disabled = new Set(disabledModels);
+      const disabledProviders = new Set(disabledProviderKeys());
+      const providers = catalogProviders.map((provider) => ({ ...provider, models: provider.models.map((model) => ({ ...model, userEnabled: !disabledProviders.has(provider.id) && !disabled.has(`${provider.id}/${model.id}`) })) }));
       // A model switch in flight owns `defaultModel`: this read may predate
       // the switch's config write, and applying it would visibly revert the
       // just-selected model.
@@ -3443,32 +3454,7 @@ export const useRuntimeStore = create<RuntimeState>((set, get) => ({
           ? { agents, commands, providers }
           : { agents, defaultModel, commands, providers },
       );
-      // Self-heal a dangling default model. It can go stale out-of-band — its
-      // provider removed, its id renamed, or the config edited outside the app
-      // — and then every send fails with "model not found". Settings only
-      // re-points it after a provider action, which never runs while the user
-      // is just chatting, so heal it here (loadCatalog runs on every connect).
-      // Skip while switching (a switch owns the model); an empty providers list
-      // (transient read failure) yields no fallback, so it stays untouched. Also
-      // skip a model the user just deliberately switched to (within the grace
-      // window): right after a switch the reconnecting instance's provider list
-      // can be incomplete, and reverting on that transient reads the user's own
-      // switch as "dangling" and points it back at an old model (#37).
-      const justSwitched =
-        defaultModel === lastSwitchModel && Date.now() - lastSwitchAt < SWITCH_HEAL_GRACE_MS;
-      if (!get().switching && !justSwitched && defaultModel) {
-        const next = fallbackDefaultModel(providers, defaultModel);
-        if (next) {
-          try {
-            await get().setDefaultModel(next);
-            toast.success(
-              i18n.t("settings:toast.defaultModelReset", { old: defaultModel, model: next }),
-            );
-          } catch {
-            // Leave it stale — the send-time error still guides to Settings.
-          }
-        }
-      }
+      // Missing or disabled selections remain visible until the user chooses a replacement.
       let skills = firstSkills;
       // The first workspace-scoped /api/skill call triggers OpenCode's lazy
       // instance init and can answer before the scan finishes — poll briefly.
@@ -3526,10 +3512,6 @@ export const useRuntimeStore = create<RuntimeState>((set, get) => ({
     // #37 diagnostics: record what we ask for so a repro (e.g. switching after a
     // plan's quota runs out) shows the exact target model.
     void logDebug(`[provider] setDefaultModel → ${model}`);
-    // Mark this as a deliberate switch so the reconnect's self-heal (loadCatalog)
-    // won't revert it against a still-warming provider list (#37).
-    lastSwitchModel = model;
-    lastSwitchAt = Date.now();
     set({ modelSwitching: true });
     // Applying the model PATCHes OpenCode's global config, which closes the
     // event stream server-side. EventSource's own reconnect does not reliably
@@ -3539,7 +3521,11 @@ export const useRuntimeStore = create<RuntimeState>((set, get) => ({
     // so switching models never flips the status or blocks the composer.
     set({ switching: true });
     try {
-      await client.setDefaultModel(model);
+      const modelSettings = getModelSettingsClient();
+      if (modelSettings) {
+        const current = await modelSettings.list();
+        await modelSettings.save({ expectedRevision: current.revision, change: { kind: "setDefault", model } });
+      } else await client.setDefaultModel(model);
       set({ defaultModel: model });
       if (!(await get().connectRetry())) {
         throw new Error(
@@ -3653,6 +3639,7 @@ export const useRuntimeStore = create<RuntimeState>((set, get) => ({
         password: password ?? undefined,
         eventStream,
         config: configStore(),
+        modelPolicy: ensureModelEnabled,
         onHistoryUpgrade: (historyUpgrade) => set({ historyUpgrade }),
       });
       opencodeClient = c;
@@ -4183,6 +4170,7 @@ export const useRuntimeStore = create<RuntimeState>((set, get) => ({
                         directory: sourceDirectory,
                         password: streamPassword,
                         eventStream,
+                        modelPolicy: ensureModelEnabled,
                       });
                       await temporaryClient.connect();
                       presentationClient = temporaryClient;
@@ -5516,6 +5504,7 @@ export const useRuntimeStore = create<RuntimeState>((set, get) => ({
         directory: dir,
         password: streamPassword,
         eventStream,
+        modelPolicy: ensureModelEnabled,
       });
       if (sharedEventHandler) c.onEvent(sharedEventHandler);
       streamClients.set(dir, c);

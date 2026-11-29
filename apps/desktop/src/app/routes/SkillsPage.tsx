@@ -1,16 +1,20 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { Bot, Check, Plus, Puzzle, Search, X } from "lucide-react";
-import type { McpServer } from "@ai4s/sdk";
-import { getClient, useRuntimeStore } from "@/lib/runtime";
+import { Bot, Check, ChevronDown, ChevronRight, Plus, Puzzle, Search, X } from "lucide-react";
+import { useRuntimeStore } from "@/lib/runtime";
+import {
+  getModelSettingsClient,
+  MODEL_SETTINGS_CHANGED,
+  refreshModelSelectionPolicy,
+  testConfiguredModel,
+} from "@/lib/modelSettings";
 import { cn } from "@/lib/cn";
 import { isGatewayWeb } from "@/lib/webMode";
-import { deleteSpecialist, isTauri, listSpecialists, saveSpecialist } from "@/lib/tauri";
-import { toast } from "@/lib/toast";
-import type { Specialist } from "@/lib/specialists";
+import { getAgentModels, getAgentVariants, isTauri, listSpecialists } from "@/lib/tauri";
+import { labelVariant, UTILITY_ROLES, type Specialist } from "@/lib/specialists";
+import { ModelConfigurationCard } from "@/components/settings/ModelConfigurationCard";
 import { SpecialistAvatar } from "@/components/specialists/SpecialistAvatar";
-import { SpecialistEditor } from "@/components/specialists/SpecialistEditor";
 import { EntryDetail, type EntryDetailTarget } from "@/components/skills/EntryDetail";
 
 /** Skill cards shown before "Show all": three rows of the grid. */
@@ -28,7 +32,8 @@ const SKILL_FILTERS: readonly SkillFilter[] = ["all", "builtin", "project", "use
  * last — a fact to glance at, not the reason anyone comes here.
  */
 export function SkillsPage() {
-  const { t } = useTranslation(["pages", "common"]);
+  const { t } = useTranslation(["pages", "common", "settings"]);
+  const navigate = useNavigate();
   // Individual selectors, not a bare `useRuntimeStore()`: the latter re-renders
   // this page on every unrelated store mutation, including the SSE fold storm of
   // an active session (#34).
@@ -50,12 +55,15 @@ export function SkillsPage() {
   // Editing is desktop-only; the runtime's subagent catalog is shared by all clients.
   const canEditSpecialists = isTauri && !isGatewayWeb;
   const [specialists, setSpecialists] = useState<Specialist[]>([]);
-  const [connectors, setConnectors] = useState<McpServer[] | null>(null);
-  const [editing, setEditing] = useState<Specialist | "new" | null>(null);
+  const [agentModels, setAgentModels] = useState<Record<string, string>>({});
+  const [agentVariants, setAgentVariants] = useState<Record<string, string>>({});
   const [viewing, setViewing] = useState<EntryDetailTarget | null>(null);
   const [skillsOpen, setSkillsOpen] = useState(false);
+  const [providersOpen, setProvidersOpen] = useState(false);
+  const [modelRevision, setModelRevision] = useState(0);
   const [skillFilter, setSkillFilter] = useState<SkillFilter>("all");
   const reloadRuntimeConfig = useRuntimeStore((s) => s.reloadRuntimeConfig);
+  const modelSettingsClient = useMemo(() => getModelSettingsClient(), []);
 
   useEffect(() => {
     if (connected) void loadCatalog();
@@ -66,41 +74,42 @@ export function SkillsPage() {
     if (!canEditSpecialists) return;
     setSpecialists(await listSpecialists().catch(() => []));
   };
+  const refreshAgentAssignments = async () => {
+    try {
+      if (modelSettingsClient) {
+        const state = await modelSettingsClient.list();
+        setAgentModels(state.agentModels);
+        setAgentVariants(state.agentVariants);
+      } else if (isTauri) {
+        const [models, variants] = await Promise.all([
+          getAgentModels().catch(() => ({})),
+          getAgentVariants().catch(() => ({})),
+        ]);
+        setAgentModels(models);
+        setAgentVariants(variants);
+      }
+    } catch {
+      /* best-effort badge metadata */
+    }
+  };
   useEffect(() => {
     void refreshSpecialists();
+    void refreshAgentAssignments();
+    const onExternalChange = () => {
+      void refreshSpecialists();
+      void refreshAgentAssignments();
+    };
+    window.addEventListener(MODEL_SETTINGS_CHANGED, onExternalChange);
+    return () => window.removeEventListener(MODEL_SETTINGS_CHANGED, onExternalChange);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const openEditor = (target: Specialist | "new") => {
-    // The editor opens at once. Models come from the catalog the page already
-    // loaded; connectors are read now, since they may have changed in
-    // Settings, and fill in when they arrive.
-    setEditing(target);
-    setConnectors(null);
-    void (async () => {
-      const mcp = await getClient()
-        ?.listMcpServers()
-        .catch(() => null);
-      setConnectors(mcp ?? []);
-    })();
+  const openRolePage = (id: string) => {
+    navigate(`/skills/specialists/${encodeURIComponent(id)}`);
   };
 
-  const onSaveSpecialist = async (specialist: Specialist, create: boolean) => {
-    await reloadRuntimeConfig(() => saveSpecialist(specialist, create));
-    await refreshSpecialists();
-    setEditing(null);
-    toast.success(
-      create
-        ? t("skills.specialists.created", { id: specialist.id })
-        : t("skills.specialists.saved", { id: specialist.id }),
-    );
-  };
-
-  const onDeleteSpecialist = async (id: string) => {
-    await reloadRuntimeConfig(() => deleteSpecialist(id));
-    await refreshSpecialists();
-    setEditing(null);
-    toast.success(t("skills.specialists.deleted", { id }));
+  const openNewSpecialist = () => {
+    navigate("/skills/specialists/new");
   };
 
   const entries = useMemo<Entry[]>(() => {
@@ -131,9 +140,10 @@ export function SkillsPage() {
       )
       .sort((a, b) => a.name.localeCompare(b.name));
   }, [skills, agents, query, workspace]);
+  const needle = query.trim().toLowerCase();
   const matchingSkills = entries.filter((e) => e.kind === "skill");
   const skillRows = matchingSkills.filter((e) => skillFilter === "all" || e.tag === skillFilter);
-  const specialistIds = new Set(specialists.map((s) => s.id));
+  const specialistIds = useMemo(() => new Set(specialists.map((s) => s.id)), [specialists]);
   // Managed, bundled and workspace subagents belong in the same section.
   const runtimeSpecialistRows = entries.filter(
     (e) => e.kind === "agent" && e.tag === "subagent" && !specialistIds.has(e.name),
@@ -141,10 +151,27 @@ export function SkillsPage() {
   const specialistCount = specialists.length + agents.filter(
     (a) => a.mode === "subagent" && !specialistIds.has(a.name),
   ).length;
-  const agentRows = entries.filter(
-    (e) => e.kind === "agent" && e.tag !== "subagent" && !specialistIds.has(e.name),
-  );
-  const needle = query.trim().toLowerCase();
+  const agentRows = useMemo(() => {
+    const base = entries.filter(
+      (e) => e.kind === "agent" && e.tag !== "subagent" && !specialistIds.has(e.name),
+    );
+    if (agents.length === 0) return base;
+    const known = new Set(agents.map((a) => a.name));
+    const utilities: Entry[] = UTILITY_ROLES.filter((name) => !known.has(name) && !specialistIds.has(name))
+      .map((name) => ({
+        kind: "agent" as const,
+        name,
+        description: t(`settings:agentModels.about.${name}`),
+        tag: "utility",
+      }))
+      .filter(
+        (e) =>
+          !needle ||
+          e.name.toLowerCase().includes(needle) ||
+          e.description.toLowerCase().includes(needle),
+      );
+    return [...base, ...utilities].sort((a, b) => a.name.localeCompare(b.name));
+  }, [agents, entries, needle, specialistIds, t]);
   const specialistRows = specialists.filter(
     (s) => !needle || s.id.includes(needle) || s.description.toLowerCase().includes(needle),
   );
@@ -191,7 +218,7 @@ export function SkillsPage() {
                 action={
                   canEditSpecialists && (
                     <button
-                      onClick={() => openEditor("new")}
+                      onClick={openNewSpecialist}
                       className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-input border border-border px-2.5 text-[13px] text-text hover:bg-surface-2"
                     >
                       <Plus size={13} strokeWidth={1.5} />
@@ -202,7 +229,7 @@ export function SkillsPage() {
               >
                 {specialistCount === 0 && canEditSpecialists ? (
                   <button
-                    onClick={() => openEditor("new")}
+                    onClick={openNewSpecialist}
                     className="w-full rounded-card border border-dashed border-border px-5 py-5 text-left hover:bg-surface-2/60"
                   >
                     <p className="text-[14px] text-text">{t("skills.specialists.emptyTitle")}</p>
@@ -213,14 +240,64 @@ export function SkillsPage() {
                 ) : (
                   <Grid>
                     {specialistRows.map((s) => (
-                      <SpecialistCard key={s.id} specialist={s} onOpen={() => openEditor(s)} />
+                      <SpecialistCard
+                        key={s.id}
+                        specialist={s}
+                        model={agentModels[s.id] ?? s.model}
+                        variant={agentVariants[s.id] ?? s.variant}
+                        onOpen={() => openRolePage(s.id)}
+                      />
                     ))}
                     {runtimeSpecialistRows.map((entry) => (
-                      <EntryCard key={`agent:${entry.name}`} entry={entry} onOpen={setViewing} />
+                      <EntryCard
+                        key={`agent:${entry.name}`}
+                        entry={entry}
+                        model={agentModels[entry.name]}
+                        variant={agentVariants[entry.name]}
+                        onOpen={() => openRolePage(entry.name)}
+                      />
                     ))}
                   </Grid>
                 )}
               </Section>
+            )}
+            {modelSettingsClient && (
+              <section className="mt-10 border-t border-faint pt-8">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-[12px] font-medium uppercase tracking-[0.06em] text-muted">
+                      {t("skills.specialists.providersManageTitle")}
+                    </h2>
+                    <p className="mt-1 text-[13px] leading-relaxed text-muted">
+                      {t("skills.specialists.providersManageHint")}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    aria-expanded={providersOpen}
+                    onClick={() => setProvidersOpen((open) => !open)}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-input border border-border px-2.5 text-[13px] text-text hover:bg-surface-2"
+                  >
+                    {providersOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    {providersOpen ? t("common:actions.collapse", "Collapse") : t("skills.specialists.providersManageAction")}
+                  </button>
+                </div>
+                {providersOpen && modelSettingsClient && (
+                  <div className="mt-5">
+                    <ModelConfigurationCard
+                      client={modelSettingsClient}
+                      catalog={providers}
+                      revisionKey={modelRevision}
+                      onChanged={async () => {
+                        await refreshModelSelectionPolicy();
+                        setModelRevision((current) => current + 1);
+                        await reloadRuntimeConfig(async () => {});
+                      }}
+                      onTest={testConfiguredModel}
+                    />
+                  </div>
+                )}
+              </section>
             )}
             {skills.length > 0 && (
               <Section title={t("skills.skillsListSection.heading")} count={skillRows.length}>
@@ -282,7 +359,13 @@ export function SkillsPage() {
               <Section title={t("skills.agentsSection.heading")} count={agentRows.length}>
                 <Grid>
                   {agentRows.map((entry) => (
-                    <EntryCard key={`agent:${entry.name}`} entry={entry} onOpen={setViewing} />
+                    <EntryCard
+                      key={`agent:${entry.name}`}
+                      entry={entry}
+                      model={agentModels[entry.name]}
+                      variant={agentVariants[entry.name]}
+                      onOpen={() => openRolePage(entry.name)}
+                    />
                   ))}
                 </Grid>
               </Section>
@@ -345,18 +428,6 @@ export function SkillsPage() {
         )}
       </div>
 
-      {editing !== null && (
-        <SpecialistEditor
-          initial={editing === "new" ? null : editing}
-          takenIds={agents.map((a) => a.name)}
-          skills={skills}
-          connectors={connectors}
-          providers={providers}
-          onSave={onSaveSpecialist}
-          onDelete={onDeleteSpecialist}
-          onClose={() => setEditing(null)}
-        />
-      )}
       {viewing && <EntryDetail entry={viewing} onClose={() => setViewing(null)} />}
     </div>
   );
@@ -370,13 +441,38 @@ function Grid({ children }: { children: React.ReactNode }) {
 const cardCls =
   "flex min-w-0 items-start gap-3 rounded-card border border-border bg-surface px-3.5 py-3 text-left transition-colors hover:bg-surface-2/50";
 
-/** One specialist; the card opens its editor. */
-function SpecialistCard({ specialist, onOpen }: { specialist: Specialist; onOpen: () => void }) {
+function roleSummaryBadge(model?: string, variant?: string): string | null {
+  if (!model && !variant) return null;
+  const shortModel = model ? (model.includes("/") ? model.slice(model.indexOf("/") + 1) : model) : null;
+  const parts = [shortModel, variant ? labelVariant(variant) : null].filter(Boolean);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+/** One specialist; the card opens its configuration page. */
+function SpecialistCard({
+  specialist,
+  model,
+  variant,
+  onOpen,
+}: {
+  specialist: Specialist;
+  model?: string;
+  variant?: string;
+  onOpen: () => void;
+}) {
+  const badge = roleSummaryBadge(model, variant);
   return (
     <button onClick={onOpen} className={cardCls}>
       <SpecialistAvatar id={specialist.id} color={specialist.color} icon={specialist.icon} />
       <div className="min-w-0 flex-1">
-        <h3 className="truncate text-[14px] text-text">{specialist.id}</h3>
+        <div className="flex items-center gap-2">
+          <h3 className="min-w-0 flex-1 truncate text-[14px] text-text">{specialist.id}</h3>
+          {badge && (
+            <span className="max-w-[9rem] shrink-0 truncate rounded-md bg-surface-2 px-1.5 py-0.5 font-mono text-[10.5px] text-muted">
+              {badge}
+            </span>
+          )}
+        </div>
         <p className="mt-0.5 line-clamp-2 text-[12.5px] leading-snug text-muted">{specialist.description}</p>
       </div>
     </button>
@@ -423,10 +519,21 @@ function Section({
 
 /** One capability: name, where it came from, two lines of description — the
  *  card opens the rest (for a skill, its SKILL.md). */
-function EntryCard({ entry, onOpen }: { entry: Entry; onOpen: (target: EntryDetailTarget) => void }) {
+function EntryCard({
+  entry,
+  model,
+  variant,
+  onOpen,
+}: {
+  entry: Entry;
+  model?: string;
+  variant?: string;
+  onOpen: (target: EntryDetailTarget) => void;
+}) {
   const { t } = useTranslation("pages");
   const label = entry.kind === "agent" ? agentModeLabel(entry.tag, t) : sourceLabel(entry.tag, t);
   const Icon = entry.kind === "agent" ? Bot : Puzzle;
+  const roleBadge = entry.kind === "agent" ? roleSummaryBadge(model, variant) : null;
   return (
     <button
       onClick={() =>
@@ -454,6 +561,9 @@ function EntryCard({ entry, onOpen }: { entry: Entry; onOpen: (target: EntryDeta
         <p className="mt-0.5 line-clamp-2 min-h-[2lh] text-[12.5px] leading-snug text-muted">
           {entry.description}
         </p>
+        {roleBadge && (
+          <p className="mt-1 truncate font-mono text-[10.5px] text-muted">{roleBadge}</p>
+        )}
       </div>
     </button>
   );
@@ -582,6 +692,7 @@ function agentModeLabel(mode: string | undefined, t: Say): string | undefined {
   if (mode === "primary") return t("skills.agentsSection.agentMode.primary");
   if (mode === "subagent") return t("skills.agentsSection.agentMode.subagent");
   if (mode === "all") return t("skills.agentsSection.agentMode.all");
+  if (mode === "utility") return t("skills.specialists.modeUtility");
   return mode;
 }
 

@@ -36,8 +36,31 @@ describe("EntryDetail", () => {
       />,
     );
     expect(await screen.findByText("Run the test in R.")).toBeInTheDocument();
-    expect(readArtifact).toHaveBeenCalledWith("/home/u/s/SKILL.md", "home");
+    expect(readArtifact).toHaveBeenCalledWith("/home/u/s/SKILL.md", "disk");
     expect(screen.getByText("/home/u/s/SKILL.md")).toBeInTheDocument();
+  });
+
+  it("reads project-level skills anywhere on disk", async () => {
+    readArtifact.mockResolvedValueOnce({
+      encoding: "utf8",
+      data: "---\nname: hig-components-menus\n---\nApple HIG guidance.",
+    });
+    render(
+      <EntryDetail
+        entry={{
+          kind: "skill",
+          name: "hig-components-menus",
+          description: "Apple HIG guidance",
+          location: "D:\\CodingProject\\research-workbench\\.agents\\skills\\hig-components-menus\\SKILL.md",
+        }}
+        onClose={() => {}}
+      />,
+    );
+    expect(await screen.findByText("Apple HIG guidance.")).toBeInTheDocument();
+    expect(readArtifact).toHaveBeenCalledWith(
+      "D:\\CodingProject\\research-workbench\\.agents\\skills\\hig-components-menus\\SKILL.md",
+      "disk",
+    );
   });
 
   it("shows only the description when there is no file to read", () => {
